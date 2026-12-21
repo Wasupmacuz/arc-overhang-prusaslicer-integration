@@ -1,9 +1,13 @@
 import os
 import sys
 import json
+import ctypes
+import threading
 import numpy as np
+from numba import njit
+from OpenGL import GL
 from PyQt5 import QtWidgets
-from PyQt5.QtGui import QDoubleValidator, QVector3D
+from PyQt5.QtGui import QDoubleValidator, QVector3D, QSurfaceFormat
 from PyQt5.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QMainWindow, QScrollArea, 
     QTableWidget, QTableWidgetItem, QWidget, QVBoxLayout, QPushButton, 
@@ -13,10 +17,7 @@ from PyQt5.QtWidgets import (
 from PyQt5.QtCore import Qt, pyqtSignal, pyqtSlot
 from pyqtgraph.opengl.shaders import ShaderProgram, VertexShader, FragmentShader
 import pyqtgraph.opengl as gl
-import numpy as np
-from numba import njit
-from PyQt5.QtGui import QSurfaceFormat
-import threading
+from pyqtgraph.opengl.GLGraphicsItem import GLGraphicsItem
 
 fmt = QSurfaceFormat()
 fmt.setSamples(4)  # Use 4x multisampling; increase for higher quality if needed.
@@ -74,6 +75,304 @@ custom = ShaderProgram('diffuseHilight',
             }
         """)
     ])
+
+_TUBE_VERTEX_SHADER = """
+#version 330 compatibility
+layout(location = 0) in vec4 a_prev;
+layout(location = 1) in vec4 a_p0;
+layout(location = 2) in vec4 a_p1;
+layout(location = 3) in vec4 a_next;
+
+uniform mat4 u_mvp;
+uniform mat3 u_normal;
+uniform float u_radius;
+uniform int u_sides;
+
+out vec3 v_normal;
+out float v_t;
+
+const float TWO_PI = 6.28318530718;
+
+// Deterministic world-space frame (right, up) for unit tangent t.
+// Using Z-up keeps consecutive horizontal segments bit-for-bit aligned
+// and completely view-independent.
+void build_frame(vec3 t, out vec3 right, out vec3 up) {
+    vec3 ref = (abs(t.z) < 0.99) ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 0.0, 0.0);
+    right = normalize(cross(ref, t));
+    up = cross(t, right);
+}
+
+// Compute smooth bisector tangent and analytical plane-projected miter scale.
+// Only scales the component lying in the bend plane so tubes never bulge vertically.
+void compute_joint(vec3 axis, vec3 other_pt, bool has_other, bool is_prev,
+                   out vec3 tang, out vec3 right, out vec3 up, out float miter_r, out float miter_u) {
+    tang = axis;
+    vec3 d_other = axis;
+    bool joined = false;
+    if (has_other) {
+        vec3 delta = is_prev ? (a_p0.xyz - other_pt) : (other_pt - a_p1.xyz);
+        float len = length(delta);
+        if (len > 1e-6) {
+            d_other = delta / len;
+            // Miter smoothly up to ~120 deg bends (cos > -0.5)
+            if (dot(d_other, axis) > -0.5) {
+                vec3 b = d_other + axis;
+                float bl = length(b);
+                if (bl > 1e-4) {
+                    tang = b / bl;
+                    joined = true;
+                }
+            }
+        }
+    }
+    build_frame(tang, right, up);
+    miter_r = 1.0;
+    miter_u = 1.0;
+    if (joined) {
+        float c = max(dot(axis, tang), 0.5);
+        float scale = min(1.0 / c, 2.0);
+        vec3 bend_n = cross(d_other, axis);
+        float bn_len = length(bend_n);
+        if (bn_len > 1e-4) {
+            bend_n /= bn_len;
+            float nr = dot(right, bend_n);
+            float nu = dot(up, bend_n);
+            // Squared projections are sign-invariant, so adjacent segments match identically.
+            miter_r = mix(1.0, scale, 1.0 - nr * nr);
+            miter_u = mix(1.0, scale, 1.0 - nu * nu);
+        }
+    }
+}
+
+void main() {
+    if (a_p0.w < 0.0 || a_p1.w < 0.0) {
+        gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+        return;
+    }
+
+    vec3 seg = a_p1.xyz - a_p0.xyz;
+    float seg_len = length(seg);
+    vec3 axis = (seg_len > 1e-6) ? (seg / seg_len) : vec3(1.0, 0.0, 0.0);
+
+    vec3 t0, r0, u0;
+    float mr0, mu0;
+    compute_joint(axis, a_prev.xyz, a_prev.w >= 0.0, true, t0, r0, u0, mr0, mu0);
+
+    vec3 t1, r1, u1;
+    float mr1, mu1;
+    compute_joint(axis, a_next.xyz, a_next.w >= 0.0, false, t1, r1, u1, mr1, mu1);
+
+    int ring_idx = gl_VertexID >> 1;
+    bool is_end = (gl_VertexID & 1) != 0;
+    float angle = (float(ring_idx % u_sides) / float(u_sides)) * TWO_PI;
+    float ca = cos(angle);
+    float sa = sin(angle);
+
+    vec3 pos;
+    vec3 wn;
+    if (!is_end) {
+        pos = a_p0.xyz + (r0 * (ca * mr0) + u0 * (sa * mu0)) * u_radius;
+        wn = r0 * ca + u0 * sa;
+    } else {
+        pos = a_p1.xyz + (r1 * (ca * mr1) + u1 * (sa * mu1)) * u_radius;
+        wn = r1 * ca + u1 * sa;
+    }
+
+    v_normal = normalize(u_normal * wn);
+    v_t = a_p1.w;
+    gl_Position = u_mvp * vec4(pos, 1.0);
+}
+"""
+
+_TUBE_FRAGMENT_SHADER = """
+#version 330 compatibility
+in vec3 v_normal;
+in float v_t;
+
+out vec4 FragColor;
+
+void main() {
+    vec3 n = normalize(v_normal);
+
+    // Same diffuseHilight lighting model as original custom shader
+    vec3 base_color = vec3(v_t, 0.0, 1.0 - v_t);
+    float p = max(n.z, 0.0);
+    p = p * p;  // contrast = 2.0
+    vec3 color = base_color * p;
+
+    float xy2 = n.x * n.x + n.y * n.y;
+    float s = xy2 * xy2;
+    color += s * (1.0 - color);
+
+    FragColor = vec4(color, 1.0);
+}
+"""
+
+
+class GCodeCapsuleItem(GLGraphicsItem):
+    """GPU-instanced true 3D tube renderer for G-code extrusions.
+
+    Stores all polylines in a single compact float32 (N, 4) VBO where
+    xyz = position and w = normalized layer gradient [0, 1] (or -1 sentinel
+    between polylines). Each instance generates a view-independent 3D cylinder
+    ring pair using shared (prev, p0, p1, next) vertices so joints miter smoothly
+    with zero camera-dependent artifacts. Layer filtering is O(1): only the
+    instance count passed to glDrawArraysInstanced changes.
+    """
+
+    def __init__(self, parentItem=None, radius=0.44, sides=8):
+        super().__init__(parentItem=parentItem)
+        self.setGLOptions('opaque')
+        self.radius = float(radius)
+        self.sides = int(sides)
+
+        self._nodes = None
+        self._layer_end = None
+        self.num_layers = 0
+        self.visible_count = 0
+        self._upload_pending = False
+
+        self._program = None
+        self._vao = None
+        self._vbo = None
+        self._u_mvp = -1
+        self._u_normal = -1
+        self._u_radius = -1
+        self._u_sides = -1
+        self._max_buffer_bytes = 0
+
+    def set_gcode_data(self, nodes, layer_end, num_layers, radius=0.44):
+        self._nodes = nodes
+        self._layer_end = layer_end
+        self.num_layers = int(num_layers)
+        self.radius = float(radius)
+        self.visible_count = int(layer_end[-1]) if layer_end is not None and len(layer_end) > 0 else 0
+        self._upload_pending = True
+        self.update()
+
+    def set_max_layer(self, layer_idx):
+        if self._layer_end is None or self.num_layers <= 0:
+            self.visible_count = 0
+            return
+        idx = int(round(layer_idx))
+        if idx < 0:
+            self.visible_count = 0
+        elif idx >= self.num_layers:
+            self.visible_count = int(self._layer_end[-1])
+        else:
+            self.visible_count = int(self._layer_end[idx])
+        self.update()
+
+    def _compile_shader(self):
+        vs = GL.glCreateShader(GL.GL_VERTEX_SHADER)
+        GL.glShaderSource(vs, _TUBE_VERTEX_SHADER)
+        GL.glCompileShader(vs)
+        if not GL.glGetShaderiv(vs, GL.GL_COMPILE_STATUS):
+            raise RuntimeError("Tube vertex shader error:\n" + GL.glGetShaderInfoLog(vs).decode('utf-8', 'replace'))
+
+        fs = GL.glCreateShader(GL.GL_FRAGMENT_SHADER)
+        GL.glShaderSource(fs, _TUBE_FRAGMENT_SHADER)
+        GL.glCompileShader(fs)
+        if not GL.glGetShaderiv(fs, GL.GL_COMPILE_STATUS):
+            raise RuntimeError("Tube fragment shader error:\n" + GL.glGetShaderInfoLog(fs).decode('utf-8', 'replace'))
+
+        prog = GL.glCreateProgram()
+        GL.glAttachShader(prog, vs)
+        GL.glAttachShader(prog, fs)
+        GL.glLinkProgram(prog)
+        if not GL.glGetProgramiv(prog, GL.GL_LINK_STATUS):
+            raise RuntimeError("Tube shader link error:\n" + GL.glGetProgramInfoLog(prog).decode('utf-8', 'replace'))
+
+        GL.glDeleteShader(vs)
+        GL.glDeleteShader(fs)
+        return prog
+
+    def _ensure_gl(self):
+        if self._program is None:
+            self._program = self._compile_shader()
+            self._u_mvp = GL.glGetUniformLocation(self._program, "u_mvp")
+            self._u_normal = GL.glGetUniformLocation(self._program, "u_normal")
+            self._u_radius = GL.glGetUniformLocation(self._program, "u_radius")
+            self._u_sides = GL.glGetUniformLocation(self._program, "u_sides")
+
+        if self._vao is None:
+            self._vao = GL.glGenVertexArrays(1)
+            self._vbo = GL.glGenBuffers(1)
+
+            GL.glBindVertexArray(self._vao)
+            GL.glBindBuffer(GL.GL_ARRAY_BUFFER, self._vbo)
+
+            # Pad VBO with 1 leading and 1 trailing sentinel so each instance can read
+            # (prev, p0, p1, next) from the same buffer with zero extra memory.
+            for loc in range(4):
+                GL.glEnableVertexAttribArray(loc)
+                GL.glVertexAttribPointer(loc, 4, GL.GL_FLOAT, GL.GL_FALSE, 16, ctypes.c_void_p(loc * 16))
+                GL.glVertexAttribDivisor(loc, 1)
+
+            GL.glBindBuffer(GL.GL_ARRAY_BUFFER, 0)
+            self._restore_default_vao()
+
+    def _restore_default_vao(self):
+        view = self.view()
+        if view is not None and hasattr(view, 'default_vao') and view.default_vao.isCreated():
+            view.default_vao.bind()
+        else:
+            GL.glBindVertexArray(0)
+
+    def _upload_nodes(self):
+        self._upload_pending = False
+        if self._nodes is None or self._nodes.shape[0] < 2:
+            self._max_buffer_bytes = 0
+            return
+        sentinel = np.array([[0.0, 0.0, 0.0, -1.0]], dtype=np.float32)
+        node_bytes = self._nodes.nbytes
+        total_bytes = node_bytes + 32  # 1 leading + 1 trailing vec4 sentinel
+        GL.glBindBuffer(GL.GL_ARRAY_BUFFER, self._vbo)
+        if total_bytes != self._max_buffer_bytes:
+            GL.glBufferData(GL.GL_ARRAY_BUFFER, total_bytes, None, GL.GL_STATIC_DRAW)
+            self._max_buffer_bytes = total_bytes
+        GL.glBufferSubData(GL.GL_ARRAY_BUFFER, 0, 16, sentinel)
+        GL.glBufferSubData(GL.GL_ARRAY_BUFFER, 16, node_bytes, self._nodes)
+        GL.glBufferSubData(GL.GL_ARRAY_BUFFER, 16 + node_bytes, 16, sentinel)
+        GL.glBindBuffer(GL.GL_ARRAY_BUFFER, 0)
+
+    def paint(self):
+        if self._nodes is None or self.visible_count <= 0:
+            if self._upload_pending and self._nodes is not None:
+                self._ensure_gl()
+                self._upload_nodes()
+            return
+
+        self.setupGLState()
+        self._ensure_gl()
+        if self._upload_pending:
+            self._upload_nodes()
+
+        mvp_mat = np.array(self.mvpMatrix().data(), dtype=np.float32)
+        normal_mat = np.array(self.modelViewMatrix().normalMatrix().data(), dtype=np.float32)
+
+        GL.glUseProgram(self._program)
+        GL.glUniformMatrix4fv(self._u_mvp, 1, GL.GL_FALSE, mvp_mat)
+        GL.glUniformMatrix3fv(self._u_normal, 1, GL.GL_FALSE, normal_mat)
+        GL.glUniform1f(self._u_radius, self.radius)
+        GL.glUniform1i(self._u_sides, self.sides)
+
+        GL.glBindVertexArray(self._vao)
+        GL.glDrawArraysInstanced(GL.GL_TRIANGLE_STRIP, 0, 2 * (self.sides + 1), self.visible_count)
+        self._restore_default_vao()
+        GL.glUseProgram(0)
+
+    def destroy_gl(self):
+        if self._vbo is not None:
+            GL.glDeleteBuffers(1, [self._vbo])
+            self._vbo = None
+        if self._vao is not None:
+            GL.glDeleteVertexArrays(1, [self._vao])
+            self._vao = None
+        if self._program is not None:
+            GL.glDeleteProgram(self._program)
+            self._program = None
+
 
 class PyQtGraphCanvas(gl.GLViewWidget):
     def __init__(self, parent=None):
@@ -138,6 +437,7 @@ class MainWindow(QMainWindow):
         self.selected_file = None
         self.current_plot = None
         self.polygon_border = None
+        self.num_layers = 0
 
         # Central widget and layout
         self.central_widget = QWidget()
@@ -179,21 +479,17 @@ class MainWindow(QMainWindow):
         self.layer_slider.setVisible(False)  # Initially hidden
         self.layer_slider.setFixedWidth(60)
         self.layer_slider.valueChanged.connect(self.on_layer_slider_changed)
-        # Warm up numba functions
-        threading.Thread(target=self.create_gcode_mesh,
-                         args=(
-                            ((
-                                (0, 0, 0),
-                                (0, 1, 0),  # 0°
-                                (1, 2, 0),  # 45°
-                                (1, 0, 0),  # 135°
-                                (2, -1, 0), # -45°
-                                (2, 2, 1),  # z change
-                                (3, 3, 1),  # 45°
-                                (4, 3, 1)   # 0°
-                            ), ),
-                        )
-                ).start()
+        # Warm up Numba parser in the background using a writable buffer
+        # matching the exact dtype/mutability returned by np.fromfile.
+        def _warmup():
+            sample = np.frombuffer(
+                b"G90\nM83\nG1 X0 Y0 Z0.2\nG1 X1 Y1 E0.1\nG1 X2 Y1 E0.1\n",
+                dtype=np.uint8,
+            ).copy()
+            nodes, seg_starts, seg_ends, seg_zs, seg_count, _, _ = _parse_gcode_bytes_numba(sample)
+            _finalize_layers(nodes, seg_starts, seg_ends, seg_zs, seg_count)
+
+        threading.Thread(target=_warmup, daemon=True).start()
         self.preview_layout.addWidget(self.preview)
         self.preview_layout.addWidget(self.layer_slider)
         self.splitter.addWidget(self.preview_widget)
@@ -227,8 +523,7 @@ class MainWindow(QMainWindow):
 
     def on_layer_slider_changed(self, value):
         if self.current_plot is not None:
-            self.update_mesh_alpha(value)
-
+            self.current_plot.set_max_layer(value)
 
     def select_file(self):
         file_name, _ = QFileDialog.getOpenFileName(self, "Select File")
@@ -241,143 +536,47 @@ class MainWindow(QMainWindow):
         if self.selected_file is None:
             return
 
-        self.line_strings = parse_gcode(self.selected_file)
-        if not self.line_strings:
+        nodes, layer_end, num_layers, centroid = parse_gcode_fast(self.selected_file)
+        if nodes is None or num_layers == 0 or len(layer_end) == 0:
             return
 
-        if self.current_plot:
-            self.preview.removeItem(self.current_plot)
-            self.current_plot = None
+        self.num_layers = num_layers
+
         if self.polygon_border:
             self.preview.removeItem(self.polygon_border)
             self.polygon_border = None
 
-        all_points = []
-        for ls in self.line_strings:
-            all_points.extend(ls)
-        valid_points = np.array([p for p in all_points if not np.isnan(p[0])], dtype=np.float32)
-        if len(valid_points) == 0:
-            return
-        
-        # self.current_plot = gl.GLLinePlotItem(pos=valid_points, color = (0.5, 1, 0.5, 0.5))
         self.draw_allowed_space_border(self.settings_menu.data)
-        import time
-        start = time.perf_counter()
-        self.mesh_data, normal_array = self.create_gcode_mesh(self.line_strings)
-        print(time.perf_counter() - start)
-        
-        # Configure layer slider
-        self.layer_slider.setRange(0, self.num_layers, step_size=1)
-        self.layer_slider.setValue(self.num_layers)  # Start with all layers visible
+
+        if self.current_plot is None:
+            self.current_plot = GCodeCapsuleItem(radius=0.44)
+            self.preview.addItem(self.current_plot)
+
+        self.current_plot.set_gcode_data(nodes, layer_end, num_layers, radius=0.44)
+
+        # Configure layer slider (0 .. num_layers - 1, all layers visible initially)
+        max_layer_idx = max(num_layers - 1, 0)
+        self.layer_slider.setRange(0, max_layer_idx, step_size=1)
+        self.layer_slider.setValue(max_layer_idx)
         self.layer_slider.setVisible(True)
 
-        self.current_plot = gl.GLMeshItem(
-            meshdata=self.mesh_data,
-            shader='diffuseHilight',
-            smooth=True,
-            computeNormals=False
-        )
-        self.current_plot.normals = normal_array
-        self.current_plot.setGLOptions('translucent')
-        self.on_layer_slider_changed(self.num_layers)
-        self.preview.addItem(self.current_plot)
-
-        center = np.mean(valid_points[:, :3], axis=0)
-        centroid = QVector3D(center[0], center[1], center[2])
         self.preview.setCameraPosition(
             distance=self.preview.opts['distance'], 
             elevation=30, 
             azimuth=-45,
-            pos=centroid
+            pos=QVector3D(float(centroid[0]), float(centroid[1]), float(centroid[2]))
         )
 
-    # Main function that processes segments and uses round_corner if needed.
-    def create_gcode_mesh(self, segments, radius=0.44, num_segments=8):
-        # Flatten z values to compute color mapping.
-        all_z = sorted(set(p[2] for seg in segments for p in seg))
-        layer_map = {k: v for v, k in enumerate(all_z)}
-        if not all_z:
-            return gl.MeshData()
-        self.num_layers = len(all_z)
-        EPSILON = 1e-6
-
-        cos_vals, sin_vals = precompute_ring_angles(num_segments)
-        
-        # Lists to accumulate results.
-        vertices_list = []
-        normals_list  = []
-        faces_list    = []
-        colors_list   = []
-        layer_id_list = []
-        base_vert_count = 0
-
-        # Process each segment.
-        for seg in segments:
-            if len(seg) < 2:
-                continue
-            current_layer = layer_map[seg[0][2]]
-            # Convert segment to float32 numpy array.
-            seg_np = np.array(seg, dtype=np.float32)
-            # Build a “cleaned” version with rounded corners.
-            # For each interior point, insert additional points.
-            # (We use the numba round_corner; note that if round_corner returns empty,
-            #  we simply skip.)
-            clean_points = [seg_np[0]]
-            for i in range(1, seg_np.shape[0]-1):
-                A = seg_np[i-1]
-                B = seg_np[i]
-                C = seg_np[i+1]
-                corner_pts = round_corner_numba(A, B, C, radius/8, 5, EPSILON)
-                if corner_pts.shape[0] > 0:
-                    # Append the rounded points.
-                    for pt in corner_pts:
-                        clean_points.append(pt)
-                else:
-                    clean_points.append(B)
-            clean_points.append(seg_np[-1])
-            clean_seg = np.vstack(clean_points)
-
-            # Process the cleaned segment (compiled).
-            verts, norms, faces, cols, layer_ids = process_segment_numba(clean_seg, radius, num_segments,
-                                                            cos_vals, sin_vals, EPSILON, current_layer, self.num_layers)
-            # Adjust face indices to account for previously accumulated vertices.
-            faces += base_vert_count
-            base_vert_count += verts.shape[0]
-            vertices_list.append(verts)
-            normals_list.append(norms)
-            colors_list.append(cols)
-            faces_list.append(faces)
-            layer_id_list.append(layer_ids)
-        
-        if len(vertices_list) == 0:
-            return gl.MeshData()
-        
-        vertices_array = np.vstack(vertices_list)
-        normals_array = np.vstack(normals_list)
-        colors_array = np.vstack(colors_list)
-        faces_array = np.vstack(faces_list).astype(np.uint32)
-        self.layer_ids = np.hstack(layer_id_list)
-
-        # Normalize normals vectorized.
-        norms_val = np.linalg.norm(normals_array, axis=1, keepdims=True)
-        norms_val[norms_val < EPSILON] = 1.0
-        normals_array /= norms_val
-
-        mesh_data = gl.MeshData()
-        mesh_data.setVertexes(vertices_array)
-        # mesh_data.setNormals(normals_array)
-        mesh_data.setFaces(faces_array)
-        mesh_data.setVertexColors(colors_array)
-        return mesh_data, normals_array
-    
     def update_mesh_alpha(self, threshold_layer):
-        if self.current_plot.colors is None:
-            return
-            
-        # Set alpha to 0.0 where layer > threshold_layer, otherwise 1.0.
-        self.current_plot.colors[:, 3] = np.where(self.layer_ids > threshold_layer, 0.0, 1.0)
-        self.current_plot.upload_vertex_buffers()
-        self.preview.update()
+        if self.current_plot is not None:
+            self.current_plot.set_max_layer(threshold_layer)
+
+    def closeEvent(self, event):
+        if self.current_plot is not None:
+            self.preview.makeCurrent()
+            self.current_plot.destroy_gl()
+            self.preview.doneCurrent()
+        super().closeEvent(event)
 
     def draw_allowed_space_border(self, settings_data):
         if not settings_data.get("General Arc Settings", {}).get("CheckForAllowedSpace"):
@@ -696,13 +895,14 @@ class SliderWithEdit(QWidget):
         if text:
             value = float(text)
             slider_value = self.float_to_slider(value)
-            if slider_value != self.value():
+            if slider_value != self.slider.value():
                 self.slider.setValue(slider_value)
-                self.valueChanged.emit(value)
 
     def setValue(self, value):
         slider_value = self.float_to_slider(value)
+        was_blocked = self.slider.blockSignals(True)
         self.slider.setValue(slider_value)
+        self.slider.blockSignals(was_blocked)
         self.update_line_edit(slider_value)
 
     def value(self):
@@ -714,296 +914,505 @@ class SliderWithEdit(QWidget):
         self.max_value = max_value
         self.step_size = step_size
         self.slider_min = 0
-        self.slider_max = int(round((self.max_value - self.min_value) / self.step_size))
+        self.slider_max = max(0, int(round((self.max_value - self.min_value) / self.step_size)))
+        was_blocked = self.slider.blockSignals(True)
         self.slider.setMinimum(self.slider_min)
         self.slider.setMaximum(self.slider_max)
-        self.setValue(self.min_value + self.step_size)
+        self.slider.blockSignals(was_blocked)
         self.lineEdit.setValidator(QDoubleValidator(self.min_value, self.max_value, 10, self))
 
 
-def parse_gcode(file_path):
-    # settings = gsettings(graphics='mayavi')
-    # gcode = gcody.read(file_path, settings=settings)
-    features = set()
-    segments = []
-    z = 0.0
-    new_z = 0.0
-    points = []
-    with open(file_path, 'r') as f:
-        for line in f:
-            if line.startswith(';TYPE:'):
-                features.add(line)
-            line = line.strip().upper().split(';', 1)[0]
-            if line.startswith('G'):
-                x, y, e = None, None, 0.0
-                parts = line.split(" ")
-                for part in parts:
-                    if part.startswith('X'):
-                        x = float(part[1:])
-                    if part.startswith('Y'):
-                        y = float(part[1:])
-                    if part.startswith('Z'):
-                        new_z = float(part[1:])
-                    if part.startswith('E'):
-                        e = float(part[1:])
-                if x and y:
-                    if e > 0 or len(points) == 0:
-                        points.append((x, y, z))
+_POW10_NEG = np.array([10.0 ** (-k) for k in range(16)], dtype=np.float64)
+
+
+@njit(cache=True, boundscheck=False)
+def _parse_float_bytes(buf, start, end):
+    i = start
+    neg = False
+    if i < end:
+        c = buf[i]
+        if c == 45:  # '-'
+            neg = True
+            i += 1
+        elif c == 43:  # '+'
+            i += 1
+
+    int_part = 0.0
+    while i < end:
+        c = buf[i]
+        if 48 <= c <= 57:
+            int_part = int_part * 10.0 + (c - 48)
+            i += 1
+        else:
+            break
+
+    val = int_part
+    if i < end and buf[i] == 46:  # '.'
+        i += 1
+        frac = 0.0
+        digits = 0
+        while i < end:
+            c = buf[i]
+            if 48 <= c <= 57:
+                if digits < 15:
+                    frac = frac * 10.0 + (c - 48)
+                    digits += 1
+                i += 1
+            else:
+                break
+        if digits > 0:
+            val += frac * _POW10_NEG[digits]
+
+    if i < end and (buf[i] == 69 or buf[i] == 101):  # 'E' or 'e'
+        i += 1
+        eneg = False
+        if i < end:
+            c = buf[i]
+            if c == 45:
+                eneg = True
+                i += 1
+            elif c == 43:
+                i += 1
+        exp = 0
+        while i < end:
+            c = buf[i]
+            if 48 <= c <= 57:
+                exp = exp * 10 + (c - 48)
+                i += 1
+            else:
+                break
+        if eneg:
+            val *= (10.0 ** (-exp))
+        else:
+            val *= (10.0 ** exp)
+
+    if neg:
+        val = -val
+    return np.float32(val)
+
+
+@njit(cache=True, boundscheck=False)
+def _parse_gcode_bytes_numba(buf):
+    """Single-pass Numba G-code parser over raw uint8 bytes.
+
+    Returns compact polyline nodes (N, 4) float32 where xyz = position and
+    w = raw Z layer (or -1.0 sentinel between polylines), plus per-polyline
+    metadata (seg_starts, seg_ends, seg_zs) and centroid sum/count.
+    """
+    n = buf.shape[0]
+    max_nodes = n // 10 + 1024
+    nodes = np.empty((max_nodes, 4), dtype=np.float32)
+    node_count = 0
+
+    max_segs = n // 64 + 1024
+    seg_starts = np.empty(max_segs, dtype=np.int32)
+    seg_ends = np.empty(max_segs, dtype=np.int32)
+    seg_zs = np.empty(max_segs, dtype=np.float32)
+    seg_count = 0
+    cur_seg_start = 0
+
+    cur_x = np.float32(0.0)
+    cur_y = np.float32(0.0)
+    cur_z = np.float32(0.0)
+    cur_e = np.float32(0.0)
+    abs_xyz = True
+    abs_e = False  # default relative (M83); updated when M82/M83 is seen
+
+    in_seg = False
+    has_pos = False
+    last_z = np.float32(0.0)
+
+    sum_x = 0.0
+    sum_y = 0.0
+    sum_z = 0.0
+    pt_count = 0
+
+    i = 0
+    while i < n:
+        # Skip leading spaces/tabs/CR/LF
+        while i < n:
+            c = buf[i]
+            if c == 32 or c == 9 or c == 13 or c == 10:
+                i += 1
+            else:
+                break
+        if i >= n:
+            break
+
+        c = buf[i]
+        # Skip full-line comments quickly
+        if c == 59:  # ';'
+            while i < n and buf[i] != 10:
+                i += 1
+            i += 1
+            continue
+
+        # Normalize ASCII letter to uppercase
+        cmd = c
+        if 97 <= cmd <= 122:
+            cmd -= 32
+
+        if cmd == 71:  # 'G'
+            i += 1
+            code = 0
+            while i < n:
+                dc = buf[i]
+                if 48 <= dc <= 57:
+                    code = code * 10 + (dc - 48)
+                    i += 1
+                else:
+                    break
+
+            if code == 0 or code == 1:
+                has_x = False
+                has_y = False
+                has_z = False
+                has_e = False
+                x_val = np.float32(0.0)
+                y_val = np.float32(0.0)
+                z_val = np.float32(0.0)
+                e_val = np.float32(0.0)
+
+                while i < n:
+                    tc = buf[i]
+                    if tc == 10 or tc == 59:  # '\n' or ';'
+                        break
+                    if tc == 32 or tc == 9 or tc == 13:
+                        i += 1
+                        continue
+                    p = tc
+                    if 97 <= p <= 122:
+                        p -= 32
+                    i += 1
+                    tok_start = i
+                    while i < n:
+                        ec = buf[i]
+                        if ec == 32 or ec == 9 or ec == 13 or ec == 10 or ec == 59:
+                            break
+                        i += 1
+                    if p == 88:  # X
+                        has_x = True
+                        x_val = _parse_float_bytes(buf, tok_start, i)
+                    elif p == 89:  # Y
+                        has_y = True
+                        y_val = _parse_float_bytes(buf, tok_start, i)
+                    elif p == 90:  # Z
+                        has_z = True
+                        z_val = _parse_float_bytes(buf, tok_start, i)
+                    elif p == 69:  # E
+                        has_e = True
+                        e_val = _parse_float_bytes(buf, tok_start, i)
+
+                # Advance past inline comment if stopped at ';'
+                if i < n and buf[i] == 59:
+                    while i < n and buf[i] != 10:
+                        i += 1
+                if i < n and buf[i] == 10:
+                    i += 1
+
+                nx = (x_val if abs_xyz else cur_x + x_val) if has_x else cur_x
+                ny = (y_val if abs_xyz else cur_y + y_val) if has_y else cur_y
+                nz = (z_val if abs_xyz else cur_z + z_val) if has_z else cur_z
+
+                de = np.float32(0.0)
+                if has_e:
+                    if abs_e:
+                        de = e_val - cur_e
+                        cur_e = e_val
                     else:
-                        if len(points) > 1:
-                            segments.append(points)
-                        points = []
-                        if x and y: points.append((x, y, z))
-                elif new_z < z:
-                    points[-1] = (points[-1][0], points[-1][1], new_z)
-                z = new_z
+                        de = e_val
+                        cur_e += e_val
+
+                moved_xy = (has_x or has_y) and ((nx != cur_x) or (ny != cur_y))
+                extruding = has_e and (de > 0.0)
+
+                if extruding and moved_xy and has_pos:
+                    if node_count + 4 >= nodes.shape[0]:
+                        new_nodes = np.empty((nodes.shape[0] * 2, 4), dtype=np.float32)
+                        new_nodes[:node_count] = nodes[:node_count]
+                        nodes = new_nodes
+                    if not in_seg or (nz != last_z):
+                        if in_seg:
+                            # Close previous polyline
+                            if seg_count >= seg_starts.shape[0]:
+                                ns = seg_starts.shape[0] * 2
+                                new_ss = np.empty(ns, dtype=np.int32)
+                                new_se = np.empty(ns, dtype=np.int32)
+                                new_sz = np.empty(ns, dtype=np.float32)
+                                new_ss[:seg_count] = seg_starts[:seg_count]
+                                new_se[:seg_count] = seg_ends[:seg_count]
+                                new_sz[:seg_count] = seg_zs[:seg_count]
+                                seg_starts = new_ss
+                                seg_ends = new_se
+                                seg_zs = new_sz
+                            seg_starts[seg_count] = cur_seg_start
+                            seg_ends[seg_count] = node_count
+                            seg_zs[seg_count] = last_z
+                            seg_count += 1
+
+                            nodes[node_count, 0] = 0.0
+                            nodes[node_count, 1] = 0.0
+                            nodes[node_count, 2] = 0.0
+                            nodes[node_count, 3] = -1.0
+                            node_count += 1
+
+                        cur_seg_start = node_count
+                        nodes[node_count, 0] = cur_x
+                        nodes[node_count, 1] = cur_y
+                        nodes[node_count, 2] = nz
+                        nodes[node_count, 3] = nz
+                        node_count += 1
+                        in_seg = True
+
+                        sum_x += cur_x
+                        sum_y += cur_y
+                        sum_z += nz
+                        pt_count += 1
+
+                    nodes[node_count, 0] = nx
+                    nodes[node_count, 1] = ny
+                    nodes[node_count, 2] = nz
+                    nodes[node_count, 3] = nz
+                    node_count += 1
+                    last_z = nz
+
+                    sum_x += nx
+                    sum_y += ny
+                    sum_z += nz
+                    pt_count += 1
+                else:
+                    if in_seg:
+                        if seg_count >= seg_starts.shape[0]:
+                            ns = seg_starts.shape[0] * 2
+                            new_ss = np.empty(ns, dtype=np.int32)
+                            new_se = np.empty(ns, dtype=np.int32)
+                            new_sz = np.empty(ns, dtype=np.float32)
+                            new_ss[:seg_count] = seg_starts[:seg_count]
+                            new_se[:seg_count] = seg_ends[:seg_count]
+                            new_sz[:seg_count] = seg_zs[:seg_count]
+                            seg_starts = new_ss
+                            seg_ends = new_se
+                            seg_zs = new_sz
+                        seg_starts[seg_count] = cur_seg_start
+                        seg_ends[seg_count] = node_count
+                        seg_zs[seg_count] = last_z
+                        seg_count += 1
+
+                        nodes[node_count, 0] = 0.0
+                        nodes[node_count, 1] = 0.0
+                        nodes[node_count, 2] = 0.0
+                        nodes[node_count, 3] = -1.0
+                        node_count += 1
+                        in_seg = False
+
+                cur_x = nx
+                cur_y = ny
+                cur_z = nz
+                if has_x and has_y:
+                    has_pos = True
+                continue
+
+            elif code == 90:
+                abs_xyz = True
+            elif code == 91:
+                abs_xyz = False
+            elif code == 92:
+                while i < n:
+                    tc = buf[i]
+                    if tc == 10 or tc == 59:
+                        break
+                    if tc == 32 or tc == 9 or tc == 13:
+                        i += 1
+                        continue
+                    p = tc
+                    if 97 <= p <= 122:
+                        p -= 32
+                    i += 1
+                    tok_start = i
+                    while i < n:
+                        ec = buf[i]
+                        if ec == 32 or ec == 9 or ec == 13 or ec == 10 or ec == 59:
+                            break
+                        i += 1
+                    if p == 69:
+                        cur_e = _parse_float_bytes(buf, tok_start, i)
+                    elif p == 88:
+                        cur_x = _parse_float_bytes(buf, tok_start, i)
+                    elif p == 89:
+                        cur_y = _parse_float_bytes(buf, tok_start, i)
+                    elif p == 90:
+                        cur_z = _parse_float_bytes(buf, tok_start, i)
+
+        elif cmd == 77:  # 'M'
+            i += 1
+            code = 0
+            while i < n:
+                dc = buf[i]
+                if 48 <= dc <= 57:
+                    code = code * 10 + (dc - 48)
+                    i += 1
+                else:
+                    break
+            if code == 82:
+                abs_e = True
+            elif code == 83:
+                abs_e = False
+
+        # Skip remainder of line
+        while i < n and buf[i] != 10:
+            i += 1
+        i += 1
+
+    if in_seg:
+        if seg_count >= seg_starts.shape[0]:
+            ns = seg_starts.shape[0] * 2
+            new_ss = np.empty(ns, dtype=np.int32)
+            new_se = np.empty(ns, dtype=np.int32)
+            new_sz = np.empty(ns, dtype=np.float32)
+            new_ss[:seg_count] = seg_starts[:seg_count]
+            new_se[:seg_count] = seg_ends[:seg_count]
+            new_sz[:seg_count] = seg_zs[:seg_count]
+            seg_starts = new_ss
+            seg_ends = new_se
+            seg_zs = new_sz
+        seg_starts[seg_count] = cur_seg_start
+        seg_ends[seg_count] = node_count
+        seg_zs[seg_count] = last_z
+        seg_count += 1
+
+    centroid = np.empty(3, dtype=np.float32)
+    if pt_count > 0:
+        inv_cnt = 1.0 / pt_count
+        centroid[0] = np.float32(sum_x * inv_cnt)
+        centroid[1] = np.float32(sum_y * inv_cnt)
+        centroid[2] = np.float32(sum_z * inv_cnt)
+    else:
+        centroid[0] = 0.0
+        centroid[1] = 0.0
+        centroid[2] = 0.0
+
+    return (
+        nodes[:node_count],
+        seg_starts[:seg_count],
+        seg_ends[:seg_count],
+        seg_zs[:seg_count],
+        seg_count,
+        pt_count,
+        centroid,
+    )
+
+
+@njit(cache=True, boundscheck=False)
+def _is_monotonic_nondecreasing(arr, n):
+    for i in range(1, n):
+        if arr[i] < arr[i - 1]:
+            return False
+    return True
+
+
+@njit(cache=True, boundscheck=False)
+def _assign_layers_inplace(nodes, seg_starts, seg_ends, seg_layer_ids, num_layers):
+    inv_layers = np.float32(1.0 / max(num_layers, 1))
+    layer_end = np.zeros(num_layers, dtype=np.int32)
+    seg_count = seg_starts.shape[0]
+    for s in range(seg_count):
+        lid = seg_layer_ids[s]
+        t = np.float32(lid) * inv_layers
+        st = seg_starts[s]
+        en = seg_ends[s]
+        for k in range(st, en):
+            nodes[k, 3] = t
+        if en - 1 > layer_end[lid]:
+            layer_end[lid] = en - 1
+    running = 0
+    for l in range(num_layers):
+        if layer_end[l] < running:
+            layer_end[l] = running
+        else:
+            running = layer_end[l]
+    return layer_end
+
+
+@njit(cache=True, boundscheck=False)
+def _repack_sorted_layers(nodes, seg_starts, seg_ends, order, seg_layer_ids, num_layers):
+    inv_layers = np.float32(1.0 / max(num_layers, 1))
+    seg_count = order.shape[0]
+    total_nodes = 0
+    for idx in range(seg_count):
+        s = order[idx]
+        total_nodes += seg_ends[s] - seg_starts[s]
+    total_nodes += max(seg_count - 1, 0)
+
+    out = np.empty((total_nodes, 4), dtype=np.float32)
+    layer_end = np.zeros(num_layers, dtype=np.int32)
+    cursor = 0
+    for idx in range(seg_count):
+        s = order[idx]
+        lid = seg_layer_ids[s]
+        t = np.float32(lid) * inv_layers
+        st = seg_starts[s]
+        en = seg_ends[s]
+        for k in range(st, en):
+            out[cursor, 0] = nodes[k, 0]
+            out[cursor, 1] = nodes[k, 1]
+            out[cursor, 2] = nodes[k, 2]
+            out[cursor, 3] = t
+            cursor += 1
+        if cursor - 1 > layer_end[lid]:
+            layer_end[lid] = cursor - 1
+        if idx + 1 < seg_count:
+            out[cursor, 0] = 0.0
+            out[cursor, 1] = 0.0
+            out[cursor, 2] = 0.0
+            out[cursor, 3] = -1.0
+            cursor += 1
+    running = 0
+    for l in range(num_layers):
+        if layer_end[l] < running:
+            layer_end[l] = running
+        else:
+            running = layer_end[l]
+    return out, layer_end
+
+
+def _finalize_layers(nodes, seg_starts, seg_ends, seg_zs, seg_count):
+    if seg_count == 0 or nodes.shape[0] == 0:
+        return None, np.empty(0, dtype=np.int32), 0
+
+    unique_zs = np.unique(seg_zs)
+    num_layers = int(unique_zs.shape[0])
+    seg_layer_ids = np.searchsorted(unique_zs, seg_zs).astype(np.int32)
+
+    if _is_monotonic_nondecreasing(seg_zs, seg_count):
+        layer_end = _assign_layers_inplace(nodes, seg_starts, seg_ends, seg_layer_ids, num_layers)
+        return nodes, layer_end, num_layers
+    else:
+        order = np.argsort(seg_zs, kind='stable').astype(np.int32)
+        sorted_nodes, layer_end = _repack_sorted_layers(nodes, seg_starts, seg_ends, order, seg_layer_ids, num_layers)
+        return sorted_nodes, layer_end, num_layers
+
+
+def parse_gcode_fast(file_path):
+    """Fast binary G-code parser returning GPU-ready (nodes, layer_end, num_layers, centroid)."""
+    raw = np.fromfile(file_path, dtype=np.uint8)
+    nodes, seg_starts, seg_ends, seg_zs, seg_count, pt_count, centroid = _parse_gcode_bytes_numba(raw)
+    if pt_count == 0 or seg_count == 0:
+        return None, np.empty(0, dtype=np.int32), 0, centroid
+    nodes, layer_end, num_layers = _finalize_layers(nodes, seg_starts, seg_ends, seg_zs, seg_count)
+    return nodes, layer_end, num_layers, centroid
+
+
+def parse_gcode(file_path):
+    """Compatible wrapper returning a list of polyline segments [(x, y, z), ...]."""
+    raw = np.fromfile(file_path, dtype=np.uint8)
+    nodes, seg_starts, seg_ends, _, seg_count, _, _ = _parse_gcode_bytes_numba(raw)
+    segments = []
+    for s in range(seg_count):
+        st = int(seg_starts[s])
+        en = int(seg_ends[s])
+        if en - st > 1:
+            segments.append(nodes[st:en, :3].tolist())
     return segments
-
-# A helper: rotate vector v about axis by angle (Rodrigues formula)
-@njit(cache=True)
-def rotate_vector_numba(v, axis, angle):
-    cos_a = np.cos(angle)
-    sin_a = np.sin(angle)
-    # compute cross product manually
-    cross = np.empty(3, dtype=np.float32)
-    cross[0] = axis[1]*v[2] - axis[2]*v[1]
-    cross[1] = axis[2]*v[0] - axis[0]*v[2]
-    cross[2] = axis[0]*v[1] - axis[1]*v[0]
-    dot_val = v[0]*axis[0] + v[1]*axis[1] + v[2]*axis[2]
-    return v * cos_a + cross * sin_a + axis * dot_val * (1 - cos_a)
-
-# Rotate basis: given previous basis (dir, right, up) and a new direction,
-# adjust the basis so that its “dir” becomes new_direction.
-@njit(cache=True)
-def rotate_basis_numba(old_dir, old_right, old_up, new_direction, EPSILON):
-    # Compute cross product of old_dir and new_direction.
-    rot_axis = np.empty(3, dtype=np.float32)
-    rot_axis[0] = old_dir[1]*new_direction[2] - old_dir[2]*new_direction[1]
-    rot_axis[1] = old_dir[2]*new_direction[0] - old_dir[0]*new_direction[2]
-    rot_axis[2] = old_dir[0]*new_direction[1] - old_dir[1]*new_direction[0]
-    rot_norm = np.sqrt(rot_axis[0]*rot_axis[0] +
-                       rot_axis[1]*rot_axis[1] +
-                       rot_axis[2]*rot_axis[2])
-    if rot_norm > EPSILON:
-        # Normalize rot_axis.
-        rot_axis[0] /= rot_norm
-        rot_axis[1] /= rot_norm
-        rot_axis[2] /= rot_norm
-        # Clamp dot product
-        dot_val = old_dir[0]*new_direction[0] + old_dir[1]*new_direction[1] + old_dir[2]*new_direction[2]
-        if dot_val > 1.0:
-            dot_val = 1.0
-        elif dot_val < -1.0:
-            dot_val = -1.0
-        angle = np.arccos(dot_val)
-        new_right = rotate_vector_numba(old_right, rot_axis, angle)
-        # Compute new_up as cross(new_direction, new_right)
-        new_up = np.empty(3, dtype=np.float32)
-        new_up[0] = new_direction[1]*new_right[2] - new_direction[2]*new_right[1]
-        new_up[1] = new_direction[2]*new_right[0] - new_direction[0]*new_right[2]
-        new_up[2] = new_direction[0]*new_right[1] - new_direction[1]*new_right[0]
-        # Force all outputs to be float32.
-        return (new_direction.astype(np.float32),
-                new_right.astype(np.float32),
-                new_up.astype(np.float32))
-    else:
-        # Return copies cast to float32.
-        return (new_direction.astype(np.float32),
-                old_right.astype(np.float32),
-                old_up.astype(np.float32))
-
-@njit(inline='always', cache=True)
-def clip_numba(x, low, high):
-    if x < low:
-        return low
-    elif x > high:
-        return high
-    else:
-        return x
-
-# A simplified rounding-corner function in Numba.
-# (For aggressive optimization we use a simplified version.)
-@njit(cache=True)
-def round_corner_numba(A, B, C, radius, num_points, EPSILON):
-    # Compute BA and BC vectors.
-    BA = A - B
-    BC = C - B
-    ba_norm = np.sqrt(BA[0]*BA[0] + BA[1]*BA[1] + BA[2]*BA[2])
-    bc_norm = np.sqrt(BC[0]*BC[0] + BC[1]*BC[1] + BC[2]*BC[2])
-    if ba_norm < EPSILON or bc_norm < EPSILON:
-        return np.empty((0, 3), dtype=np.float32)
-    # Compute cross product of BC and BA.
-    cross_3d = np.empty(3, dtype=np.float32)
-    cross_3d[0] = BC[1]*BA[2] - BC[2]*BA[1]
-    cross_3d[1] = BC[2]*BA[0] - BC[0]*BA[2]
-    cross_3d[2] = BC[0]*BA[1] - BC[1]*BA[0]
-    cross_norm = np.sqrt(cross_3d[0]*cross_3d[0] +
-                         cross_3d[1]*cross_3d[1] +
-                         cross_3d[2]*cross_3d[2])
-    if cross_norm < EPSILON:
-        return np.empty((0, 3), dtype=np.float32)
-    normal = cross_3d / cross_norm
-    # Define local coordinate system: u along BA, v = cross(normal, u)
-    u = BA / ba_norm
-    v = np.empty(3, dtype=np.float32)
-    v[0] = normal[1]*u[2] - normal[2]*u[1]
-    v[1] = normal[2]*u[0] - normal[0]*u[2]
-    v[2] = normal[0]*u[1] - normal[1]*u[0]
-    v_norm = np.sqrt(v[0]*v[0] + v[1]*v[1] + v[2]*v[2])
-    if v_norm < EPSILON:
-        return np.empty((0, 3), dtype=np.float32)
-    v /= v_norm
-    # Project BC direction into local coords.
-    w = BC / bc_norm
-    w_local_0 = u[0]*w[0] + u[1]*w[1] + u[2]*w[2]
-    w_local_1 = v[0]*w[0] + v[1]*w[1] + v[2]*w[2]
-    norm_w_local = np.sqrt(w_local_0*w_local_0 + w_local_1*w_local_1)
-    if norm_w_local < EPSILON:
-        return np.empty((0, 3), dtype=np.float32)
-    # Angle at B using our clip function.
-    theta = np.arccos(clip_numba(w_local_0/norm_w_local, np.float32(-1.0), np.float32(1.0)))
-    if np.abs(np.pi - theta) < EPSILON:
-        return np.empty((0, 3), dtype=np.float32)
-    L = radius / np.tan(theta/2)
-    # Check if L exceeds the lengths of BA or BC
-    if L > ba_norm or L > bc_norm:
-        return np.empty((0, 3), dtype=np.float32)
-
-    # Tangent points in local coords:
-    T1_0 = L
-    T1_1 = 0.0
-    T2_0 = L * (w_local_0/norm_w_local)
-    T2_1 = L * (w_local_1/norm_w_local)
-    # Bisector in local coords:
-    bis0 = 1.0 + w_local_0/norm_w_local
-    bis1 = 0.0 + w_local_1/norm_w_local
-    bis_norm = np.sqrt(bis0*bis0 + bis1*bis1)
-    bis0 /= bis_norm
-    bis1 /= bis_norm
-    d = radius / np.sin(theta/2)
-    O0 = d * bis0
-    O1 = d * bis1
-    # Compute start and end angles relative to circle center O.
-    start_angle = np.arctan2(T1_1 - O1, T1_0 - O0)
-    end_angle   = np.arctan2(T2_1 - O1, T2_0 - O0)
-    diff = end_angle - start_angle
-    diff = (diff + np.pi) % (2*np.pi) - np.pi
-    if diff < 0:
-        diff += 2*np.pi
-    angles = np.linspace(start_angle, start_angle + diff, num_points)
-    out = np.empty((num_points, 3), dtype=np.float32)
-    for i in range(num_points):
-        x = O0 + radius * np.cos(angles[i])
-        y = O1 + radius * np.sin(angles[i])
-        # Map back to 3D: B + x*u + y*v.
-        out[i, 0] = B[0] + x*u[0] + y*v[0]
-        out[i, 1] = B[1] + x*u[1] + y*v[1]
-        out[i, 2] = B[2] + x*u[2] + y*v[2]
-    return out
-
-
-# Process a single (cleaned) segment.
-# clean_seg is assumed to be an (N,3) float32 array.
-@njit(cache=True)
-def process_segment_numba(clean_seg, radius, num_segments, cos_vals, sin_vals, EPSILON, layer_num, num_layers):
-    N = clean_seg.shape[0]
-    # Estimate maximum counts.
-    max_verts = N * num_segments
-    max_faces = (N - 1) * 2 * num_segments
-    vertices = np.empty((max_verts, 3), dtype=np.float32)
-    normals  = np.empty((max_verts, 3), dtype=np.float32)
-    colors   = np.empty((max_verts, 4), dtype=np.float32)
-    faces    = np.empty((max_faces, 3), dtype=np.int32)
-    layer_indices = np.empty(max_verts, dtype=np.int32)
-    vert_idx = 0
-    face_idx = 0
-
-    # Initialize basis using first direction.
-    direction = clean_seg[1] - clean_seg[0]
-    norm_val = np.sqrt(direction[0]*direction[0] +
-                    direction[1]*direction[1] +
-                    direction[2]*direction[2])
-    if norm_val < EPSILON:
-        direction = np.array([1, 0, 0], dtype=np.float32)
-    else:
-        direction /= norm_val
-    # REF_UP = (0,0,1)
-    REF_UP = np.array([0, 0, 1], dtype=np.float32)
-    right = np.empty(3, dtype=np.float32)
-    right[0] = REF_UP[1]*direction[2] - REF_UP[2]*direction[1]
-    right[1] = REF_UP[2]*direction[0] - REF_UP[0]*direction[2]
-    right[2] = REF_UP[0]*direction[1] - REF_UP[1]*direction[0]
-    right_norm = np.sqrt(right[0]*right[0] + right[1]*right[1] + right[2]*right[2])
-    if right_norm < EPSILON:
-        right = np.array([1, 0, 0], dtype=np.float32)
-    else:
-        right /= right_norm
-    up = np.empty(3, dtype=np.float32)
-    up[0] = direction[1]*right[2] - direction[2]*right[1]
-    up[1] = direction[2]*right[0] - direction[0]*right[2]
-    up[2] = direction[0]*right[1] - direction[1]*right[0]
-    basis_dir = direction.copy()
-    basis_right = right.copy()
-    basis_up = up.copy()
-    
-    for i in range(N):
-        current_point = clean_seg[i]
-        # Compute per-vertex direction.
-        if i == 0:
-            d = clean_seg[1] - current_point
-        elif i == N - 1:
-            d = current_point - clean_seg[N - 2]
-        else:
-            d = clean_seg[i+1] - clean_seg[i-1]
-        norm_d = np.sqrt(d[0]*d[0] + d[1]*d[1] + d[2]*d[2])
-        if norm_d < EPSILON:
-            d = basis_dir
-        else:
-            d /= norm_d
-        if i > 0:
-            basis_dir, basis_right, basis_up = rotate_basis_numba(basis_dir, basis_right, basis_up, d, EPSILON)
-        else:
-            basis_dir = d
-
-        # Generate ring vertices for current_point.
-        for j in range(num_segments):
-            idx = vert_idx + j
-            # radial vector = basis_right*cos + basis_up*sin
-            radial = basis_right * cos_vals[j] + basis_up * sin_vals[j]
-            vertices[idx, 0] = current_point[0] + radius * radial[0]
-            vertices[idx, 1] = current_point[1] + radius * radial[1]
-            vertices[idx, 2] = current_point[2] + radius * radial[2]
-            normals[idx, 0] = radial[0]
-            normals[idx, 1] = radial[1]
-            normals[idx, 2] = radial[2]
-            # Compute color from z.
-            t = layer_num / num_layers
-            colors[idx, 0] = t
-            colors[idx, 1] = 0.0
-            colors[idx, 2] = 1.0 - t
-            colors[idx, 3] = 1.0
-            layer_indices[idx] = layer_num
-
-        # Connect with previous ring if i>0.
-        if i > 0:
-            for j in range(num_segments):
-                i0 = vert_idx - num_segments + j
-                i1 = vert_idx - num_segments + ((j+1) % num_segments)
-                i2 = vert_idx + ((j+1) % num_segments)
-                i3 = vert_idx + j
-                faces[face_idx, 0] = i0; faces[face_idx, 1] = i1; faces[face_idx, 2] = i2
-                face_idx += 1
-                faces[face_idx, 0] = i0; faces[face_idx, 1] = i2; faces[face_idx, 2] = i3
-                face_idx += 1
-        vert_idx += num_segments
-    return vertices[:vert_idx], normals[:vert_idx], faces[:face_idx], colors[:vert_idx], layer_indices[:vert_idx]
-
-# Precompute ring angles once.
-def precompute_ring_angles(num_segments):
-    angles = np.linspace(0, 2*np.pi, num_segments, endpoint=False).astype(np.float32)
-    cos_vals = np.cos(angles).astype(np.float32)
-    sin_vals = np.sin(angles).astype(np.float32)
-    return cos_vals, sin_vals
 
 if __name__ == '__main__':
     app = QApplication(sys.argv)
