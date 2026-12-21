@@ -137,7 +137,7 @@
         },
         "MinArea": {
             "value": 0.0,
-            "description": "Minimum overhang area to generate arcs. Unit: mm\u00c2\u00b2",
+            "description": "Minimum overhang area to generate arcs. Unit: mm\u00b2",
             "name": "Minimum Overhang Area",
             "min": 0.0,
             "max": 10000.0,
@@ -348,7 +348,7 @@
             "name": "Warning Below Filling Percentage",
             "min": 0.0,
             "max": 100.0,
-            "step_size": 0.1
+            "step_size": 0.01
         }
     }
 }

@@ -437,6 +437,7 @@ class MainWindow(QMainWindow):
         self.selected_file = None
         self.current_plot = None
         self.polygon_border = None
+        self._allowed_space_state = None
         self.num_layers = 0
 
         # Central widget and layout
@@ -459,7 +460,8 @@ class MainWindow(QMainWindow):
         self.splitter = QSplitter(Qt.Horizontal)
         
         # Settings menu
-        self.settings_menu = SettingsMenu(os.path.join(HERE, 'settings.json'))
+        self.settings_menu = SettingsMenu(os.path.join(HERE, 'settings.json'), os.path.join(HERE, 'defaults'))
+        self.settings_menu.settingsChanged.connect(self.on_settings_changed)
         self.settings_menu.setVisible(False)
         self.settings_menu.setMinimumWidth(200)  # Minimum width for settings
         self.settings_menu.setSizePolicy(QtWidgets.QSizePolicy.MinimumExpanding, 
@@ -542,10 +544,6 @@ class MainWindow(QMainWindow):
 
         self.num_layers = num_layers
 
-        if self.polygon_border:
-            self.preview.removeItem(self.polygon_border)
-            self.polygon_border = None
-
         self.draw_allowed_space_border(self.settings_menu.data)
 
         if self.current_plot is None:
@@ -578,22 +576,44 @@ class MainWindow(QMainWindow):
             self.preview.doneCurrent()
         super().closeEvent(event)
 
-    def draw_allowed_space_border(self, settings_data):
-        if not settings_data.get("General Arc Settings", {}).get("CheckForAllowedSpace"):
-            return  # Don't need to draw
-        
-        # Retrieve the list of points from the JSON setting.
-        allowed_space = settings_data.get("General Arc Settings", {}).get("AllowedSpaceForArcs", {}).get("value", [])
-        if len(allowed_space) < 3:
-            return  # Nothing to draw
+    def on_settings_changed(self, settings_data):
+        self.settings_menu.save_button.setText("Save Settings*")
+        self.draw_allowed_space_border(settings_data)
 
-        # Ensure the polygon is closed.
-        if allowed_space[0] != allowed_space[-1]:
-            allowed_space.append(allowed_space[0])
-        
+    def draw_allowed_space_border(self, settings_data):
+        general_arc = settings_data.get("General Arc Settings", {})
+        enabled = bool(general_arc.get("CheckForAllowedSpace", {}).get("value", False))
+
+        valid_points = []
+        if enabled:
+            allowed_space = general_arc.get("AllowedSpaceForArcs", {}).get("value", [])
+            for pt in allowed_space:
+                if isinstance(pt, (list, tuple)) and len(pt) >= 2:
+                    try:
+                        valid_points.append((float(pt[0]), float(pt[1])))
+                    except (TypeError, ValueError):
+                        pass
+
+        new_state = (enabled, tuple(valid_points)) if enabled and len(valid_points) >= 3 else (False, ())
+        if new_state == self._allowed_space_state:
+            return
+        self._allowed_space_state = new_state
+
+        if self.polygon_border is not None:
+            self.preview.removeItem(self.polygon_border)
+            self.polygon_border = None
+
+        if not new_state[0]:
+            return  # Don't need to draw
+
+        # Close the polygon without mutating settings_data.
+        points = list(valid_points)
+        if points[0] != points[-1]:
+            points.append(points[0])
+
         # Convert 2D points into 3D coordinates with z=0.
-        points_3d = np.array([[x, y, 0.0] for x, y in allowed_space], dtype=np.float32)
-        
+        points_3d = np.array([[x, y, 0.0] for x, y in points], dtype=np.float32)
+
         # Create a line plot item to draw the polygon border.
         self.polygon_border = gl.GLLinePlotItem(
             pos=points_3d,
@@ -615,11 +635,13 @@ class MainWindow(QMainWindow):
                 axis * np.dot(axis, v) * (1 - np.cos(theta)))
 
 class SettingsMenu(QWidget):
+
     settingsChanged = pyqtSignal(dict)  # Signal to notify settings changes
-    def __init__(self, json_file):
+    def __init__(self, json_file, defaults_file):
         super().__init__()
         self.json_file = json_file
-        with open(self.json_file, 'r') as f:
+        self.defaults_file = defaults_file
+        with open(self.json_file, 'r', encoding='utf-8') as f:
             self.data = json.load(f)
         self.init_ui()
 
@@ -628,16 +650,8 @@ class SettingsMenu(QWidget):
         self.scroll_area = QScrollArea()
         self.scroll_area.setWidgetResizable(True)
 
-        # Create a widget for the scroll area's contents
-        self.content_widget = QWidget()
-        self.scroll_area.setWidget(self.content_widget)
-
-        # Main layout for the content widget
-        self.content_layout = QVBoxLayout()
-        self.content_widget.setLayout(self.content_layout)
-
-        # Create widgets for the settings
-        self.create_widgets(self.data, self.content_layout)
+        # Populate the scroll area with setting widgets
+        self.rebuild_widgets()
 
         # Set the scroll area as part of the main layout
         main_layout = QVBoxLayout()
@@ -646,12 +660,32 @@ class SettingsMenu(QWidget):
         # Add a button to save settings
         self.save_button = QPushButton("Save Settings")
         self.save_button.clicked.connect(self.save_settings)
-
-        # Add the save button to the main layout
         main_layout.addWidget(self.save_button)
+
+        # Add a button to undo changes
+        self.undo_button = QPushButton("Undo Changes")
+        self.undo_button.clicked.connect(self.undo_changes)
+        main_layout.addWidget(self.undo_button)
+
+        # Add a button to reset settings to default
+        self.reset_button = QPushButton("Reset to Default")
+        self.reset_button.clicked.connect(self.reset_settings)
+        main_layout.addWidget(self.reset_button)
 
         # Set the main layout for the SettingsMenu
         self.setLayout(main_layout)
+
+    def rebuild_widgets(self):
+        scrollbar = self.scroll_area.verticalScrollBar()
+        scroll_pos = scrollbar.value()
+
+        self.content_widget = QWidget()
+        self.content_layout = QVBoxLayout()
+        self.content_widget.setLayout(self.content_layout)
+        self.create_widgets(self.data, self.content_layout)
+        self.scroll_area.setWidget(self.content_widget)
+
+        scrollbar.setValue(scroll_pos)
 
     def create_widgets(self, data, layout, parent_data=None, key=None):
         if isinstance(data, dict):
@@ -690,7 +724,8 @@ class SettingsMenu(QWidget):
                         setting_value = min(max(setting_value, min_val), max_val)
                         
                         # Determine step_size based on the type of setting_value and 'step_size' in 'v'
-                        if isinstance(setting_value, int):
+                        is_int = isinstance(setting_value, int) and not isinstance(setting_value, bool)
+                        if is_int:
                             step_size = 1
                         else:
                             step_size = v.get('step_size', 0.1)
@@ -700,7 +735,7 @@ class SettingsMenu(QWidget):
                         slider.setToolTip(setting_description)
                         group_layout.addWidget(slider)
                         slider.valueChanged.connect(
-                            lambda value, d=data, k=k: self.update_number(d, k, value)
+                            lambda value, d=data, k=k, is_int=is_int: self.update_number(d, k, value, is_int)
                         )
                     elif isinstance(setting_value, list) and all(isinstance(item, list) for item in setting_value):
                         table = QTableWidget()
@@ -711,14 +746,8 @@ class SettingsMenu(QWidget):
                         button_layout.addWidget(add_button)
                         button_layout.addWidget(remove_button)
 
-                        # Connect buttons
-                        add_button.clicked.connect(lambda _, t=table: self.add_table_row(t))
-                        add_button.clicked.connect(lambda _, d=data, k=k, t=table: self.update_list_of_lists(d, k, t))
-                        remove_button.clicked.connect(lambda _, t=table: self.remove_table_row(t))
-                        remove_button.clicked.connect(lambda _, d=data, k=k, t=table: self.update_list_of_lists(d, k, t))
-
                         rows = len(setting_value)
-                        cols = len(setting_value[0]) if rows > 0 else 0
+                        cols = len(setting_value[0]) if rows > 0 else 2
                         table.setRowCount(rows)
                         table.setColumnCount(cols)
                         for row in range(rows):
@@ -726,12 +755,18 @@ class SettingsMenu(QWidget):
                                 item = QTableWidgetItem(str(setting_value[row][col]))
                                 item.setFlags(item.flags() | Qt.ItemIsEditable)
                                 table.setItem(row, col, item)
-                        table.setHorizontalHeaderLabels(['X', 'Y'])
+                        table.setHorizontalHeaderLabels(['X', 'Y'][:cols])
                         table.setSizeAdjustPolicy(QtWidgets.QAbstractScrollArea.AdjustToContents)
-                        table.resizeColumnsToContents()
-                        table.resizeRowsToContents()
                         table.setToolTip(setting_description)
-                        table.setFixedSize(table.sizeHint())
+                        self._resize_table(table)
+
+                        # Connect buttons and edits
+                        add_button.clicked.connect(
+                            lambda _, d=data, k=k, t=table: self._on_add_table_row(d, k, t)
+                        )
+                        remove_button.clicked.connect(
+                            lambda _, d=data, k=k, t=table: self._on_remove_table_row(d, k, t)
+                        )
                         group_layout.addWidget(table)
                         group_layout.addLayout(button_layout)
                         table.itemChanged.connect(
@@ -767,13 +802,41 @@ class SettingsMenu(QWidget):
             lineEdit = QLineEdit(str(data))
             layout.addWidget(lineEdit)
 
-    def add_table_row(self, table):
-        current_rows = table.rowCount()
-        table.insertRow(current_rows)
-        # Initialize new row with default values (0.0)
+    def _resize_table(self, table):
+        table.resizeColumnsToContents()
+        table.resizeRowsToContents()
+        width = table.verticalHeader().sizeHint().width() + table.frameWidth() * 2 + 4
         for col in range(table.columnCount()):
-            item = QTableWidgetItem("0.0")
-            table.setItem(current_rows, col, item)
+            width += table.columnWidth(col)
+        height = table.horizontalHeader().sizeHint().height() + table.frameWidth() * 2 + 4
+        for row in range(table.rowCount()):
+            height += table.rowHeight(row)
+        if height > 250:
+            width += table.verticalScrollBar().sizeHint().width()
+        table.setMinimumWidth(width)
+        table.setFixedHeight(min(height, 250))
+
+    def _on_add_table_row(self, data, key, table):
+        self.add_table_row(table)
+        self.update_list_of_lists(data, key, table)
+
+    def _on_remove_table_row(self, data, key, table):
+        self.remove_table_row(table)
+        self.update_list_of_lists(data, key, table)
+
+    def add_table_row(self, table):
+        was_blocked = table.blockSignals(True)
+        try:
+            current_rows = table.rowCount()
+            table.insertRow(current_rows)
+            # Initialize new row with default values (0.0)
+            for col in range(table.columnCount()):
+                item = QTableWidgetItem("0.0")
+                item.setFlags(item.flags() | Qt.ItemIsEditable)
+                table.setItem(current_rows, col, item)
+        finally:
+            table.blockSignals(was_blocked)
+        self._resize_table(table)
 
     def remove_table_row(self, table: QTableWidget):
         current_row = table.currentRow()
@@ -781,8 +844,8 @@ class SettingsMenu(QWidget):
             current_row = table.rowCount() - 1
         if current_row >= 0 and table.rowCount() > 1: # Must have at least one row at all times
             table.removeRow(current_row)
+            self._resize_table(table)
 
-    @pyqtSlot(QTableWidgetItem)
     def update_list_of_lists(self, data, key, table):
         rows = table.rowCount()
         cols = table.columnCount()
@@ -791,29 +854,58 @@ class SettingsMenu(QWidget):
             row_data = []
             for col in range(cols):
                 item = table.item(row, col)
-                if item is not None:
+                if item is None:
+                    return
+                try:
                     value = float(item.text())  # Assuming numerical values
-                    row_data.append(value)
+                except ValueError:
+                    return
+                row_data.append(value)
             new_list.append(row_data)
         # Update the data
         data[key]['value'] = new_list
+        self._resize_table(table)
+        self.settingsChanged.emit(self.data.copy())
 
     @pyqtSlot(int)
     def update_list(self, data, key, index):
         data[key]['value'] = self.data[key][index]
+        self.settingsChanged.emit(self.data.copy())
 
     @pyqtSlot(int)
     def update_bool(self, data, key, state):
-        data[key]['value'] = bool(state)
+        data[key]['value'] = (state == Qt.Checked)
+        self.settingsChanged.emit(self.data.copy())
 
-    @pyqtSlot(float)
-    def update_number(self, data, key, value):
-        data[key]['value'] = value
+    def update_number(self, data, key, value, is_int=False):
+        data[key]['value'] = int(round(value)) if is_int else value
+        self.settingsChanged.emit(self.data.copy())
+
+    @pyqtSlot(str)
+    def update_string(self, data, key, text):
+        data[key]['value'] = text
+        self.settingsChanged.emit(self.data.copy())
 
     def save_settings(self):
-        with open(self.json_file, 'w') as f:
+        with open(self.json_file, 'w', encoding='utf-8') as f:
             json.dump(self.data, f, indent=4)
         print("Settings saved.")
+        self.settingsChanged.emit(self.data.copy())  # Emit the updated settings
+        self.save_button.setText("Save Settings")
+
+    def undo_changes(self):
+        with open(self.json_file, 'r', encoding='utf-8') as f:
+            self.data = json.load(f)
+        self.rebuild_widgets()
+        print("Changes undone.")
+        self.settingsChanged.emit(self.data.copy())  # Emit the updated settings
+        self.save_button.setText("Save Settings")
+
+    def reset_settings(self):
+        with open(self.defaults_file, 'r', encoding='utf-8') as f:
+            self.data = json.load(f)
+        self.rebuild_widgets()
+        print("Settings reset to default.")
         self.settingsChanged.emit(self.data.copy())  # Emit the updated settings
 
 class SliderWithEdit(QWidget):
@@ -829,14 +921,13 @@ class SliderWithEdit(QWidget):
         self.line_edit_position = line_edit_position
 
         # Calculate slider range.
-        self.slider_min = int(round(self.min_value))
-        self.slider_max = int(round((self.max_value - self.min_value) / self.step_size))
+        self.slider_min = 0
+        self.slider_max = max(0, int(round((self.max_value - self.min_value) / self.step_size)))
 
         # Create slider widget with the specified orientation.
         self.slider = QSlider(self.orientation)
         self.slider.setMinimum(self.slider_min)
         self.slider.setMaximum(self.slider_max)
-        self.slider.setValue(self.float_to_slider(self.min_value + self.step_size))
 
         # Create the QLineEdit with a validator.
         self.lineEdit = QLineEdit()
@@ -891,12 +982,20 @@ class SliderWithEdit(QWidget):
         self.valueChanged.emit(value)
 
     def update_slider(self):
-        text = self.lineEdit.text()
-        if text:
+        text = self.lineEdit.text().strip()
+        if not text:
+            self.update_line_edit(self.slider.value())
+            return
+        try:
             value = float(text)
-            slider_value = self.float_to_slider(value)
-            if slider_value != self.slider.value():
-                self.slider.setValue(slider_value)
+        except ValueError:
+            self.update_line_edit(self.slider.value())
+            return
+        slider_value = self.float_to_slider(value)
+        if slider_value != self.slider.value():
+            self.slider.setValue(slider_value)
+        else:
+            self.update_line_edit(slider_value)
 
     def setValue(self, value):
         slider_value = self.float_to_slider(value)
