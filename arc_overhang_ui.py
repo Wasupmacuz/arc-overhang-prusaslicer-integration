@@ -1,8 +1,12 @@
 import os
 import sys
+import copy
 import json
+import time
 import ctypes
 import threading
+import importlib.util
+import traceback
 import numpy as np
 from numba import njit
 from OpenGL import GL
@@ -12,9 +16,9 @@ from PyQt5.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QMainWindow, QScrollArea, 
     QTableWidget, QTableWidgetItem, QWidget, QVBoxLayout, QPushButton, 
     QFileDialog, QGroupBox, QSlider, QSplitter, QLineEdit,
-    QHBoxLayout
+    QHBoxLayout, QLabel, QMessageBox, QProgressBar
 )
-from PyQt5.QtCore import Qt, pyqtSignal, pyqtSlot
+from PyQt5.QtCore import Qt, QObject, QThread, pyqtSignal, pyqtSlot
 from pyqtgraph.opengl.shaders import ShaderProgram, VertexShader, FragmentShader
 import pyqtgraph.opengl as gl
 from pyqtgraph.opengl.GLGraphicsItem import GLGraphicsItem
@@ -31,6 +35,98 @@ feature_colors = (
 )
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+BACKEND_SCRIPT_PATH = os.path.join(HERE, 'arc_overhangs_v1.0.0.py')
+
+
+def _load_arc_backend():
+    """Dynamically load arc_overhangs_v1.0.0.py (filename contains dots)."""
+    spec = importlib.util.spec_from_file_location('arc_overhangs', BACKEND_SCRIPT_PATH)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Could not load backend script: {BACKEND_SCRIPT_PATH}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class ArcGenerationWorker(QObject):
+    """Background worker that runs arc_overhangs_v1.0.0.py and streams live previews."""
+
+    previewUpdated = pyqtSignal(object, object, int, object)
+    progressUpdated = pyqtSignal(int, int)
+    statusUpdated = pyqtSignal(str)
+    warningReceived = pyqtSignal(str)
+    finished = pyqtSignal(dict)
+    failed = pyqtSignal(str)
+
+    def __init__(self, input_path, settings_data, backend_module):
+        super().__init__()
+        self.input_path = input_path
+        self.settings_data = copy.deepcopy(settings_data)
+        self._backend = backend_module
+        self._cancel_event = threading.Event()
+        self._layer_bytes = []
+        self._last_preview_emit = 0.0
+        self._preview_dirty = False
+
+    def cancel(self):
+        self._cancel_event.set()
+
+    def _emit_live_preview(self, force=False):
+        now = time.monotonic()
+        if not force and (now - self._last_preview_emit) < 0.08:
+            self._preview_dirty = True
+            return
+        if not self._layer_bytes:
+            return
+        buf = bytearray()
+        for chunk in self._layer_bytes:
+            buf.extend(chunk)
+        raw = np.frombuffer(buf, dtype=np.uint8)
+        nodes, layer_end, num_layers, centroid = parse_gcode_bytes(raw)
+        if nodes is not None and num_layers > 0 and len(layer_end) > 0:
+            self.previewUpdated.emit(nodes, layer_end, num_layers, centroid)
+        self._last_preview_emit = time.monotonic()
+        self._preview_dirty = False
+
+    @pyqtSlot()
+    def run(self):
+        def _on_layers_initialized(layers):
+            self._layer_bytes = ["".join(layer_lines).encode('utf-8') for layer_lines in layers]
+
+        def _on_layer_processed(layer_idx, total_layers, lines, was_modified, z):
+            self.progressUpdated.emit(layer_idx + 1, total_layers)
+            if was_modified and 0 <= layer_idx < len(self._layer_bytes):
+                self._layer_bytes[layer_idx] = "".join(lines).encode('utf-8')
+                self._emit_live_preview(force=False)
+
+        def _on_status(msg):
+            self.statusUpdated.emit(msg)
+
+        def _on_warning(msg):
+            self.warningReceived.emit(msg)
+
+        try:
+            with open(self.input_path, 'r', encoding='UTF-8') as stream:
+                result = self._backend.main(
+                    stream,
+                    self.input_path,
+                    self.settings_data,
+                    on_layers_initialized=_on_layers_initialized,
+                    on_layer_processed=_on_layer_processed,
+                    on_status=_on_status,
+                    on_warning=_on_warning,
+                    cancel_event=self._cancel_event,
+                    write_output=False,
+                    skip_input=True,
+                )
+            if self._preview_dirty and not result.get('cancelled', False):
+                self._emit_live_preview(force=True)
+            self.finished.emit(result)
+        except Exception as e:
+            traceback.print_exc()
+            self.failed.emit(str(e))
+
+
 custom = ShaderProgram('diffuseHilight', 
     [   
         VertexShader("""
@@ -433,28 +529,85 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("Interactive GCode Preview")
-        self.setGeometry(100, 100, 800, 600)
+        self.setGeometry(100, 100, 960, 680)
         self.selected_file = None
         self.current_plot = None
         self.polygon_border = None
         self._allowed_space_state = None
         self.num_layers = 0
+        self._backend = None
+        self._worker_thread = None
+        self._worker = None
+        self.processed_layers = None
+        self.processed_modified = False
 
         # Central widget and layout
         self.central_widget = QWidget()
         self.setCentralWidget(self.central_widget)
         self.layout = QVBoxLayout(self.central_widget)
+        self.layout.setContentsMargins(6, 4, 6, 4)
+        self.layout.setSpacing(4)
 
-        # File selection at the top
+        # Compact single-row top toolbar
+        self.controls_bar = QWidget()
+        self.controls_bar.setObjectName("controlsBar")
+        self.controls_bar.setSizePolicy(
+            QtWidgets.QSizePolicy.Expanding,
+            QtWidgets.QSizePolicy.Fixed,
+        )
+        controls_layout = QHBoxLayout(self.controls_bar)
+        controls_layout.setContentsMargins(0, 0, 0, 0)
+        controls_layout.setSpacing(6)
+
         self.file_selection = QPushButton("Select File")
         self.file_selection.clicked.connect(self.select_file)
-        self.layout.addWidget(self.file_selection)
+        controls_layout.addWidget(self.file_selection)
+
+        self.generate_button = QPushButton("Generate Arcs")
+        self.generate_button.setObjectName("primaryButton")
+        self.generate_button.setEnabled(False)
+        self.generate_button.clicked.connect(self.start_arc_generation)
+        controls_layout.addWidget(self.generate_button)
+
+        self.cancel_button = QPushButton("Cancel")
+        self.cancel_button.setEnabled(False)
+        self.cancel_button.setVisible(False)
+        self.cancel_button.clicked.connect(self.cancel_arc_generation)
+        controls_layout.addWidget(self.cancel_button)
+
+        self.save_output_button = QPushButton("Save Output")
+        self.save_output_button.setEnabled(False)
+        self.save_output_button.clicked.connect(self.save_output)
+        controls_layout.addWidget(self.save_output_button)
+
+        controls_layout.addStretch(1)
 
         # Add QCheckBox to control settings visibility
         self.show_settings_checkbox = QCheckBox("Show Settings")
         self.show_settings_checkbox.setChecked(False)
         self.show_settings_checkbox.stateChanged.connect(self.on_checkbox_toggled)
-        self.layout.addWidget(self.show_settings_checkbox)
+        controls_layout.addWidget(self.show_settings_checkbox)
+        self.layout.addWidget(self.controls_bar, stretch=0)
+
+        # Compact status bar at the bottom so only the toolbar sits above the viewer
+        self.status_bar = self.statusBar()
+        self.status_bar.setSizeGripEnabled(False)
+        self.status_label = QLabel("Select a G-code file to begin.")
+        self.status_label.setObjectName("statusLabel")
+        self.status_label.setSizePolicy(
+            QtWidgets.QSizePolicy.Expanding,
+            QtWidgets.QSizePolicy.Fixed,
+        )
+        self.status_bar.addWidget(self.status_label, 1)
+
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setMinimum(0)
+        self.progress_bar.setMaximum(100)
+        self.progress_bar.setValue(0)
+        self.progress_bar.setFixedWidth(220)
+        self.progress_bar.setFixedHeight(16)
+        self.progress_bar.setVisible(False)
+        self.status_bar.addPermanentWidget(self.progress_bar)
 
         # Splitter for settings and preview
         self.splitter = QSplitter(Qt.Horizontal)
@@ -474,6 +627,8 @@ class MainWindow(QMainWindow):
         self.preview_widget.setSizePolicy(QtWidgets.QSizePolicy.Expanding, 
                                         QtWidgets.QSizePolicy.Expanding)
         self.preview_layout = QHBoxLayout(self.preview_widget)
+        self.preview_layout.setContentsMargins(0, 0, 0, 0)
+        self.preview_layout.setSpacing(4)
         self.preview = PyQtGraphCanvas()
         # Add layer slider
         self.layer_slider = SliderWithEdit(value=0, min_value=0, max_value=100, step_size=1,
@@ -503,7 +658,7 @@ class MainWindow(QMainWindow):
         self.splitter.setStretchFactor(0, 1)
         self.splitter.setStretchFactor(1, 3)
 
-        self.layout.addWidget(self.splitter)
+        self.layout.addWidget(self.splitter, stretch=1)
 
     def on_checkbox_toggled(self, state):
         if state == Qt.Checked:
@@ -528,22 +683,29 @@ class MainWindow(QMainWindow):
             self.current_plot.set_max_layer(value)
 
     def select_file(self):
-        file_name, _ = QFileDialog.getOpenFileName(self, "Select File")
+        file_name, _ = QFileDialog.getOpenFileName(
+            self, "Select File", "", "G-code Files (*.gcode *.gco *.g);;All Files (*)"
+        )
         if file_name:
             self.selected_file = file_name
+            self.processed_layers = None
+            self.processed_modified = False
+            self.save_output_button.setEnabled(False)
+            self.generate_button.setEnabled(True)
+            self.setWindowTitle(f"Interactive GCode Preview — {os.path.basename(file_name)}")
+            self.status_label.setText(f"Loaded: {os.path.basename(file_name)}")
             self.update_preview()
             self.show_settings_checkbox.setChecked(True)
 
-    def update_preview(self):
-        if self.selected_file is None:
-            return
-
-        nodes, layer_end, num_layers, centroid = parse_gcode_fast(self.selected_file)
+    def _apply_preview_data(self, nodes, layer_end, num_layers, centroid, recenter=True):
         if nodes is None or num_layers == 0 or len(layer_end) == 0:
             return
 
-        self.num_layers = num_layers
+        old_max = max(self.num_layers - 1, 0)
+        was_at_top = (self.num_layers == 0) or (int(round(self.layer_slider.value())) >= old_max)
+        prev_val = int(round(self.layer_slider.value()))
 
+        self.num_layers = num_layers
         self.draw_allowed_space_border(self.settings_menu.data)
 
         if self.current_plot is None:
@@ -552,24 +714,187 @@ class MainWindow(QMainWindow):
 
         self.current_plot.set_gcode_data(nodes, layer_end, num_layers, radius=0.44)
 
-        # Configure layer slider (0 .. num_layers - 1, all layers visible initially)
         max_layer_idx = max(num_layers - 1, 0)
         self.layer_slider.setRange(0, max_layer_idx, step_size=1)
-        self.layer_slider.setValue(max_layer_idx)
+        target_val = max_layer_idx if (recenter or was_at_top) else min(prev_val, max_layer_idx)
+        self.layer_slider.setValue(target_val)
+        self.current_plot.set_max_layer(target_val)
         self.layer_slider.setVisible(True)
 
-        self.preview.setCameraPosition(
-            distance=self.preview.opts['distance'], 
-            elevation=30, 
-            azimuth=-45,
-            pos=QVector3D(float(centroid[0]), float(centroid[1]), float(centroid[2]))
+        if recenter:
+            self.preview.setCameraPosition(
+                distance=self.preview.opts['distance'],
+                elevation=30,
+                azimuth=-45,
+                pos=QVector3D(float(centroid[0]), float(centroid[1]), float(centroid[2]))
+            )
+
+    def update_preview(self):
+        if self.selected_file is None:
+            return
+
+        nodes, layer_end, num_layers, centroid = parse_gcode_fast(self.selected_file)
+        self._apply_preview_data(nodes, layer_end, num_layers, centroid, recenter=True)
+
+    def _set_processing_state(self, running):
+        self.file_selection.setEnabled(not running)
+        self.generate_button.setEnabled((not running) and self.selected_file is not None)
+        self.cancel_button.setVisible(running)
+        self.cancel_button.setEnabled(running)
+        self.progress_bar.setVisible(running)
+        if running:
+            self.save_output_button.setEnabled(False)
+            self.progress_bar.setValue(0)
+        else:
+            self.save_output_button.setEnabled(bool(self.processed_layers) and self.processed_modified)
+
+    def _cleanup_worker(self):
+        self._worker = None
+        self._worker_thread = None
+
+    def start_arc_generation(self):
+        if self.selected_file is None or self._worker_thread is not None:
+            return
+
+        if self._backend is None:
+            try:
+                self._backend = _load_arc_backend()
+            except Exception as e:
+                msg = (
+                    f"Could not load arc_overhangs_v1.0.0.py:\n{e}\n\n"
+                    "Make sure all dependencies from requirements.txt are installed "
+                    "in this Python environment."
+                )
+                self.status_label.setText(f"Backend error: {e}")
+                QMessageBox.warning(self, "Missing Backend Dependency", msg)
+                return
+
+        self.processed_layers = None
+        self.processed_modified = False
+        self._set_processing_state(True)
+        self.status_label.setText("Starting arc generation...")
+
+        self._worker_thread = QThread(self)
+        self._worker = ArcGenerationWorker(
+            self.selected_file,
+            self.settings_menu.data,
+            self._backend,
         )
+        self._worker.moveToThread(self._worker_thread)
+
+        self._worker_thread.started.connect(self._worker.run)
+        self._worker.previewUpdated.connect(self.on_live_preview_updated)
+        self._worker.progressUpdated.connect(self.on_progress_updated)
+        self._worker.statusUpdated.connect(self.on_status_updated)
+        self._worker.warningReceived.connect(self.on_warning_received)
+        self._worker.finished.connect(self.on_generation_finished)
+        self._worker.failed.connect(self.on_generation_failed)
+        self._worker.finished.connect(self._worker_thread.quit)
+        self._worker.failed.connect(self._worker_thread.quit)
+        self._worker_thread.finished.connect(self._worker.deleteLater)
+        self._worker_thread.finished.connect(self._worker_thread.deleteLater)
+        self._worker_thread.finished.connect(self._cleanup_worker)
+
+        self._worker_thread.start()
+
+    def cancel_arc_generation(self):
+        if self._worker is not None:
+            self.cancel_button.setEnabled(False)
+            self.status_label.setText("Cancelling...")
+            self._worker.cancel()
+
+    @pyqtSlot(object, object, int, object)
+    def on_live_preview_updated(self, nodes, layer_end, num_layers, centroid):
+        self._apply_preview_data(nodes, layer_end, num_layers, centroid, recenter=False)
+
+    @pyqtSlot(int, int)
+    def on_progress_updated(self, current, total):
+        if total > 0:
+            self.progress_bar.setMaximum(total)
+            self.progress_bar.setValue(current)
+
+    @pyqtSlot(str)
+    def on_status_updated(self, message):
+        self.status_label.setText(message)
+
+    @pyqtSlot(str)
+    def on_warning_received(self, message):
+        self.status_label.setText(f"Warning: {message}")
+
+    @pyqtSlot(dict)
+    def on_generation_finished(self, result):
+        self.processed_layers = result.get('layers')
+        self.processed_modified = bool(result.get('modified', False))
+        cancelled = bool(result.get('cancelled', False))
+        num_overhangs = int(result.get('num_overhangs', 0))
+        self._set_processing_state(False)
+
+        if cancelled:
+            self.status_label.setText("Generation cancelled.")
+        elif self.processed_modified:
+            self.status_label.setText(
+                f"Complete: {num_overhangs} overhang layer(s) converted to arcs."
+            )
+        elif num_overhangs > 0:
+            self.status_label.setText(
+                f"Found {num_overhangs} overhang(s), but no arcs could be generated."
+            )
+        else:
+            self.status_label.setText(
+                "Complete: no matching overhangs found."
+            )
+
+    @pyqtSlot(str)
+    def on_generation_failed(self, error_message):
+        self._set_processing_state(False)
+        self.status_label.setText(f"Error: {error_message}")
+        QMessageBox.critical(self, "Arc Generation Failed", error_message)
+
+    def save_output(self):
+        if not self.processed_layers:
+            return
+
+        configured_path = (
+            self.settings_menu.data
+            .get("General Settings", {})
+            .get("Path2Output", {})
+            .get("value", "")
+        )
+        default_path = ""
+        if configured_path and os.path.isdir(os.path.dirname(configured_path)):
+            default_path = configured_path
+        elif self.selected_file:
+            stem, ext = os.path.splitext(self.selected_file)
+            default_path = f"{stem}_arcs{ext or '.gcode'}"
+
+        output_path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Save Processed G-code",
+            default_path,
+            "G-code Files (*.gcode *.gco *.g);;All Files (*)",
+        )
+        if not output_path:
+            return
+
+        try:
+            with open(output_path, 'w', encoding='UTF-8') as f:
+                for layer_lines in self.processed_layers:
+                    f.writelines(layer_lines)
+            self.status_label.setText(f"Saved: {output_path}")
+        except OSError as e:
+            self.status_label.setText(f"Save failed: {e}")
+            QMessageBox.critical(self, "Save Failed", f"Could not write output file:\n{e}")
 
     def update_mesh_alpha(self, threshold_layer):
         if self.current_plot is not None:
             self.current_plot.set_max_layer(threshold_layer)
 
     def closeEvent(self, event):
+        if self._worker_thread is not None:
+            if self._worker is not None:
+                self._worker.cancel()
+            self._worker_thread.quit()
+            self._worker_thread.wait(3000)
         if self.current_plot is not None:
             self.preview.makeCurrent()
             self.current_plot.destroy_gl()
@@ -1491,14 +1816,19 @@ def _finalize_layers(nodes, seg_starts, seg_ends, seg_zs, seg_count):
         return sorted_nodes, layer_end, num_layers
 
 
-def parse_gcode_fast(file_path):
-    """Fast binary G-code parser returning GPU-ready (nodes, layer_end, num_layers, centroid)."""
-    raw = np.fromfile(file_path, dtype=np.uint8)
+def parse_gcode_bytes(raw):
+    """Parse a writable uint8 numpy array into GPU-ready (nodes, layer_end, num_layers, centroid)."""
     nodes, seg_starts, seg_ends, seg_zs, seg_count, pt_count, centroid = _parse_gcode_bytes_numba(raw)
     if pt_count == 0 or seg_count == 0:
         return None, np.empty(0, dtype=np.int32), 0, centroid
     nodes, layer_end, num_layers = _finalize_layers(nodes, seg_starts, seg_ends, seg_zs, seg_count)
     return nodes, layer_end, num_layers, centroid
+
+
+def parse_gcode_fast(file_path):
+    """Fast binary G-code parser returning GPU-ready (nodes, layer_end, num_layers, centroid)."""
+    raw = np.fromfile(file_path, dtype=np.uint8)
+    return parse_gcode_bytes(raw)
 
 
 def parse_gcode(file_path):

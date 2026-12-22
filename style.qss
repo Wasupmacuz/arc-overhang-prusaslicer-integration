@@ -28,6 +28,75 @@ QPushButton:pressed {
     background-color: #2c2c2c; /* Darker when pressed */
 }
 
+QPushButton:disabled {
+    background-color: #2b2b2b;
+    border: 1px solid #444444;
+    color: #777777;
+}
+
+QPushButton#primaryButton {
+    background-color: #0077aa;
+    border: 1px solid #00aaff;
+    color: #ffffff;
+    font-weight: bold;
+}
+
+QPushButton#primaryButton:hover {
+    background-color: #0099dd;
+}
+
+QPushButton#primaryButton:pressed {
+    background-color: #005588;
+}
+
+QPushButton#primaryButton:disabled {
+    background-color: #2b3a42;
+    border: 1px solid #445560;
+    color: #778892;
+}
+
+QWidget#controlsBar QPushButton {
+    padding: 4px 12px;
+    font-size: 13px;
+}
+
+QWidget#controlsBar QCheckBox {
+    font-size: 13px;
+}
+
+QStatusBar {
+    background-color: #2b2b2b;
+    border-top: 1px solid #3c3f41;
+    min-height: 22px;
+    max-height: 24px;
+}
+
+QStatusBar::item {
+    border: none;
+}
+
+QLabel#statusLabel {
+    background-color: transparent;
+    color: #cccccc;
+    font-size: 12px;
+    padding: 0px 4px;
+}
+
+QProgressBar {
+    background-color: #222222;
+    border: 1px solid #5a5a5a;
+    border-radius: 4px;
+    text-align: center;
+    color: #ffffff;
+    font-size: 11px;
+    height: 14px;
+}
+
+QProgressBar::chunk {
+    background-color: #00aaff;
+    border-radius: 3px;
+}
+
 /* Checkbox */
 QCheckBox {
     spacing: 5px;                   /* Space between the checkbox and label */

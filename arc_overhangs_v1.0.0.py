@@ -49,8 +49,9 @@ KNOWN ISSUES:
 import sys
 import argparse
 import re
+import threading
 import traceback
-from typing import Any, List, Tuple
+from typing import Any, Callable, List, Optional, Tuple
 from math import (
     log2,
     ceil,
@@ -105,11 +106,70 @@ max=max
 min=min
 len=len
 
-def makeFullSettingDict(jsonSettingDict: dict, gCodeSettingDict: dict) -> dict:
-    """Merge two dictionaries"""
+def flatten_settings(settings_dict: Optional[dict]) -> dict:
+    """Flatten nested UI settings JSON (category -> key -> {'value': ...}) into a flat dict.
 
-    gCodeSettingDict.update(jsonSettingDict)
-    return gCodeSettingDict
+    Already-flat dictionaries are preserved. Converts AllowedSpaceForArcs coordinate
+    lists into a Shapely Polygon when possible.
+    """
+    flat: dict = {}
+    if not settings_dict:
+        return flat
+
+    def _walk(node):
+        if not isinstance(node, dict):
+            return
+        for k, v in node.items():
+            if isinstance(v, dict):
+                if "value" in v and "description" in v:
+                    flat[k] = v["value"]
+                elif "value" in v and len(v) <= 6 and not any(
+                    isinstance(sub, dict) and "value" in sub for sub in v.values()
+                ):
+                    flat[k] = v["value"]
+                else:
+                    _walk(v)
+            else:
+                flat[k] = v
+
+    _walk(settings_dict)
+
+    allowed = flat.get("AllowedSpaceForArcs")
+    if isinstance(allowed, (list, tuple)) and len(allowed) >= 3:
+        try:
+            pts = [(float(pt[0]), float(pt[1])) for pt in allowed if len(pt) >= 2]
+            if len(pts) >= 3:
+                flat["AllowedSpaceForArcs"] = Polygon(pts)
+        except (TypeError, ValueError):
+            flat["AllowedSpaceForArcs"] = None
+    elif not isinstance(allowed, Geometry):
+        flat["AllowedSpaceForArcs"] = None
+
+    return flat
+
+
+def makeFullSettingDict(jsonSettingDict: dict, gCodeSettingDict: dict) -> dict:
+    """Merge two dictionaries (JSON settings override G-code settings)."""
+    merged = dict(gCodeSettingDict)
+    merged.update(jsonSettingDict)
+    return merged
+
+
+_interactive_mode = True
+_warning_callback: Optional[Callable[[str], None]] = None
+
+
+def _pause_if_interactive(prompt: str) -> None:
+    if _interactive_mode:
+        input(prompt)
+
+
+def _safe_plt_show() -> None:
+    """Only call plt.show() when running on the main thread."""
+    if threading.current_thread() is threading.main_thread():
+        plt.show()
+    else:
+        plt.close()
 
 slicer: str = None
 
@@ -231,269 +291,349 @@ def getSlicerSpecificName(name: str):
 ################################# MAIN FUNCTION #################################
 #################################################################################
 #at the top, for better reading
-def main(gCodeFileStream, path2GCode, json_settings) -> None:
-    """Process G-code to generate and inject arc infill for overhangs."""
-    gCodeLines = gCodeFileStream.readlines()
-    gCodeSettingDict = readSettingsFromGCode2dict(gcodeLines=gCodeLines, fallbackValuesDict={"Fallback_nozzle_diameter": 0.4, "Fallback_filament_diameter": 1.75})  # ADD FALLBACK VALUES HERE
-    parameters = makeFullSettingDict(gCodeSettingDict=gCodeSettingDict)
-    
-    if not checkforNecesarrySettings(gCodeSettingDict=gCodeSettingDict):
-        warnings.warn(message=f"Incompatible {slicer}-Settings used!")
-        input("Can not run script, gcode unmodified. Press enter to close.")
-        raise ValueError("Incompatible Settings used!")
-    
-    # Initialize variables
-    layerobjs = []
-    gcodeWasModified = False
-    numOverhangs = 0
-    lastfansetting = 0
-    
-    layers = splitGCodeIntoLayers(gcode=gCodeLines)
-    gCodeFileStream.close()
-    print("layers:", len(layers))
-    
-    for idl, layerlines in enumerate(layers):
-        layer = Layer(layerlines, parameters, idl)
-        layer.addZ()
-        layer.addHeight()
-        lastfansetting = layer.spotFanSetting(lastfansetting)
-        layerobjs.append(layer)
-    
-    for idl, layer in enumerate(layerobjs):
-        modify = False
-        if idl < 2:
-            continue  # No overhangs in the first layer and don't mess with the setup
-        else:
-            prevLayer = layerobjs[idl - 1]
-            layer.extract_features()
-            layer.spotBridgeInfill()
-            layer.makePolysFromBridgeInfill(extend=parameters.get("ExtendArcsIntoPerimeter", 1))
-            layer.polys = layer.mergePolys()
-            if parameters.get("ReplaceInternalBridging", False):
-                layer.indexOverhangPerimeters()
-            layer.verifyinfillpolys(prevLayer=prevLayer, maxDistForValidation=2 * parameters.get("perimeter_extrusion_width"))
+def main(
+    gCodeFileStream,
+    path2GCode,
+    json_settings,
+    *,
+    on_layer_processed: Optional[Callable[[int, int, List[str], bool, Optional[float]], None]] = None,
+    on_layers_initialized: Optional[Callable[[List[List[str]]], None]] = None,
+    on_status: Optional[Callable[[str], None]] = None,
+    on_warning: Optional[Callable[[str], None]] = None,
+    cancel_event: Optional[threading.Event] = None,
+    write_output: bool = True,
+    skip_input: bool = False,
+) -> dict:
+    """Process G-code to generate and inject arc infill for overhangs.
 
-            # ARC GENERATION
-            if layer.validpolys:
-                numOverhangs += 1
-                print(f"overhang found layer {idl}:", len(layer.polys), f"Z: {layer.z:.2f}")
-                layer.indexValidPolys()
-                
-                # Set special cooling settings for the follow-up layers
-                maxZ = layer.z + parameters.get("specialCoolingZdist")
-                idoffset = 1
-                currZ = layer.z
-                while currZ < maxZ and idl + idoffset <= len(layerobjs) - 1:
-                    currZ = layerobjs[idl + idoffset].z
-                    layerobjs[idl + idoffset].oldpolys.extend(layer.validpolys)
-                    layerobjs[idl + idoffset].indexOldPolys()
-                    idoffset += 1
+    Optional streaming callbacks allow a UI to display progress and live previews:
+      - on_layers_initialized(layers): called once after splitting into layers.
+      - on_layer_processed(layer_idx, total_layers, lines, was_modified, z):
+        called as each layer finishes processing with its finalized G-code lines.
+      - on_status(message): called with human-readable status updates.
+      - on_warning(message): called when a warning is emitted.
+      - cancel_event: threading.Event checked between layers and overhang polygons.
+      - write_output: if False, skip writing the output file to disk.
+      - skip_input: if True, raise exceptions instead of blocking on input().
+    """
+    global _interactive_mode, _warning_callback
+    prev_interactive = _interactive_mode
+    prev_warning_cb = _warning_callback
+    _interactive_mode = not skip_input
+    _warning_callback = on_warning
 
-                arcOverhangGCode = []
-                
-                for poly in layer.validpolys:
-                    # Make parameters more readable
-                    MinDistanceFromPerimeter = parameters.get("MinDistanceFromPerimeter")  # How much 'bumpiness' you accept in the outline. Lower will generate more small arcs to follow the perimeter better (corners!). Good practice: 2 perimeters + threshold of 2 width = minimal exact touching (if rMin satisfied)
-                    rMax = parameters.get("RMax", 15)
-                    arcWidth = parameters.get("ArcWidth")
-                    rMin = parameters.get("ArcCenterOffset") + arcWidth / 1.5
-                    rMinStart = parameters.get("nozzle_diameter")
-                    
-                    # Initialize
-                    finalarcs = []
-                    arcs4gcode = []
-                    
-                    # Find StartPoint and StartLineString
-                    startLineString, boundaryWithOutStartLine = prevLayer.makeStartLineString(poly, parameters)
-                    if startLineString is None:
-                        warnings.warn("Skipping Polygon because no StartLine Found")
-                        layer.failedArcGenPolys.append(poly)
-                        continue
-                    prepare(boundaryWithOutStartLine)
-                    startpt = getStartPtOnLS(startLineString, parameters)
+    def _emit_status(msg: str) -> None:
+        print(msg)
+        if on_status is not None:
+            on_status(msg)
 
-                    # First step in Arc Generation
-                    concentricArcs = generateMultipleConcentricArcs(startpt, rMinStart, rMax, boundaryWithOutStartLine, poly, parameters)
-                    # print(f"number of concentric arcs generated:", len(concentricArcs))
-                    if len(concentricArcs) < parameters.get("MinStartArcs"):
-                        # Possibly bad chosen startpt, error handling:
-                        startpt = getStartPtOnLS(segmentize(startLineString, 0.1), parameters)
+    try:
+        gCodeLines = gCodeFileStream.readlines()
+        gCodeSettingDict = readSettingsFromGCode2dict(
+            gcodeLines=gCodeLines,
+            fallbackValuesDict={"Fallback_nozzle_diameter": 0.4, "Fallback_filament_diameter": 1.75},
+        )
+        flat_json_settings = flatten_settings(json_settings)
+        parameters = makeFullSettingDict(jsonSettingDict=flat_json_settings, gCodeSettingDict=gCodeSettingDict)
+
+        if not checkforNecesarrySettings(gCodeSettingDict=gCodeSettingDict):
+            warnings.warn(message=f"Incompatible {slicer}-Settings used!")
+            _pause_if_interactive("Can not run script, gcode unmodified. Press enter to close.")
+            raise ValueError("Incompatible Settings used!")
+
+        # Initialize variables
+        layerobjs = []
+        gcodeWasModified = False
+        numOverhangs = 0
+        lastfansetting = 0
+        cancelled = False
+
+        layers = splitGCodeIntoLayers(gcode=gCodeLines)
+        gCodeFileStream.close()
+        total_layers = len(layers)
+        _emit_status(f"layers: {total_layers}")
+
+        if on_layers_initialized is not None:
+            on_layers_initialized(layers)
+
+        for idl, layerlines in enumerate(layers):
+            layer = Layer(layerlines, parameters, idl)
+            layer.addZ()
+            layer.addHeight()
+            lastfansetting = layer.spotFanSetting(lastfansetting)
+            layerobjs.append(layer)
+
+        for idl, layer in enumerate(layerobjs):
+            if cancel_event is not None and cancel_event.is_set():
+                cancelled = True
+                _emit_status("Processing cancelled.")
+                break
+
+            modify = False
+            if idl >= 2:
+                prevLayer = layerobjs[idl - 1]
+                layer.extract_features()
+                layer.spotBridgeInfill()
+                layer.makePolysFromBridgeInfill(extend=parameters.get("ExtendArcsIntoPerimeter", 1))
+                layer.polys = layer.mergePolys()
+                if parameters.get("ReplaceInternalBridging", False):
+                    layer.indexOverhangPerimeters()
+                layer.verifyinfillpolys(prevLayer=prevLayer, maxDistForValidation=2 * parameters.get("perimeter_extrusion_width"))
+
+                # ARC GENERATION
+                if layer.validpolys:
+                    numOverhangs += 1
+                    z_display = f"{layer.z:.2f}" if layer.z is not None else "?"
+                    _emit_status(f"Overhang found layer {idl}/{total_layers - 1}: {len(layer.polys)} region(s), Z: {z_display}")
+                    layer.indexValidPolys()
+
+                    # Set special cooling settings for the follow-up layers
+                    special_cooling_z = parameters.get("specialCoolingZdist", 0.0) or 0.0
+                    if layer.z is not None and special_cooling_z > 0:
+                        maxZ = layer.z + special_cooling_z
+                        idoffset = 1
+                        currZ = layer.z
+                        while currZ < maxZ and idl + idoffset <= len(layerobjs) - 1:
+                            next_z = layerobjs[idl + idoffset].z
+                            if next_z is None:
+                                break
+                            currZ = next_z
+                            layerobjs[idl + idoffset].oldpolys.extend(layer.validpolys)
+                            layerobjs[idl + idoffset].indexOldPolys()
+                            idoffset += 1
+
+                    arcOverhangGCode = []
+
+                    for poly in layer.validpolys:
+                        if cancel_event is not None and cancel_event.is_set():
+                            cancelled = True
+                            _emit_status("Processing cancelled.")
+                            break
+
+                        # Make parameters more readable
+                        MinDistanceFromPerimeter = parameters.get("MinDistanceFromPerimeter", 0.42)
+                        rMax = parameters.get("RMax", 15)
+                        arcWidth = parameters.get("ArcWidth", 0.38)
+                        rMin = parameters.get("ArcCenterOffset", 0.6) + arcWidth / 1.5
+                        rMinStart = parameters.get("nozzle_diameter", 0.4)
+
+                        # Initialize
+                        finalarcs = []
+                        arcs4gcode = []
+
+                        # Find StartPoint and StartLineString
+                        startLineString, boundaryWithOutStartLine = prevLayer.makeStartLineString(poly, parameters)
+                        if startLineString is None:
+                            warnings.warn("Skipping Polygon because no StartLine Found")
+                            layer.failedArcGenPolys.append(poly)
+                            continue
+                        prepare(boundaryWithOutStartLine)
+                        startpt = getStartPtOnLS(startLineString, parameters)
+
+                        # First step in Arc Generation
                         concentricArcs = generateMultipleConcentricArcs(startpt, rMinStart, rMax, boundaryWithOutStartLine, poly, parameters)
-                        if len(concentricArcs) < parameters.get("MinStartArcs"):  # Still insufficient start: try random
-                            print(f"Layer {idl}: Using random Startpoint")
-                            for idr in range(10):
-                                startpt = getStartPtOnLS(startLineString, parameters, choseRandom=True)
-                                concentricArcs = generateMultipleConcentricArcs(startpt, rMinStart, rMax, boundaryWithOutStartLine, poly, parameters)
-                                if len(concentricArcs) >= parameters.get("MinStartArcs"):
-                                    break
-                            if len(concentricArcs) < parameters.get("MinStartArcs"):
+                        min_start_arcs = parameters.get("MinStartArcs", 2)
+                        if len(concentricArcs) < min_start_arcs:
+                            startpt = getStartPtOnLS(segmentize(startLineString, 0.1), parameters)
+                            concentricArcs = generateMultipleConcentricArcs(startpt, rMinStart, rMax, boundaryWithOutStartLine, poly, parameters)
+                            if len(concentricArcs) < min_start_arcs:
+                                print(f"Layer {idl}: Using random Startpoint")
                                 for idr in range(10):
-                                    startpt = getStartPtOnLS(segmentize(startLineString, 0.1), parameters, choseRandom=True)
+                                    startpt = getStartPtOnLS(startLineString, parameters, choseRandom=True)
                                     concentricArcs = generateMultipleConcentricArcs(startpt, rMinStart, rMax, boundaryWithOutStartLine, poly, parameters)
-                                    if len(concentricArcs) >= parameters.get("MinStartArcs"):
+                                    if len(concentricArcs) >= min_start_arcs:
                                         break
-                            if len(concentricArcs) < parameters.get("MinStartArcs"):
-                                warnings.warn("Initialization Error: no concentric Arc could be generated at startpoints, moving on")
-                                layer.failedArcGenPolys.append(poly)
-                                continue
-                    destroy_prepared(boundaryWithOutStartLine)
-                    arcBoundaries = getArcBoundaries(concentricArcs)
-                    finalarcs.append(concentricArcs[-1])
-                    filledSpace = Polygon(finalarcs[0].circle).intersection(poly)
+                                if len(concentricArcs) < min_start_arcs:
+                                    for idr in range(10):
+                                        startpt = getStartPtOnLS(segmentize(startLineString, 0.1), parameters, choseRandom=True)
+                                        concentricArcs = generateMultipleConcentricArcs(startpt, rMinStart, rMax, boundaryWithOutStartLine, poly, parameters)
+                                        if len(concentricArcs) >= min_start_arcs:
+                                            break
+                                if len(concentricArcs) < min_start_arcs:
+                                    warnings.warn("Initialization Error: no concentric Arc could be generated at startpoints, moving on")
+                                    layer.failedArcGenPolys.append(poly)
+                                    continue
+                        destroy_prepared(boundaryWithOutStartLine)
+                        arcBoundaries = getArcBoundaries(concentricArcs)
+                        finalarcs.append(concentricArcs[-1])
+                        filledSpace = Polygon(finalarcs[0].circle).intersection(poly)
 
-                    # Start BFS (breadth first search algorithm) to fill the remaining space
-                    remainingArcs, finalFilledSpace = fill_remaining_space(concentricArcs[-1], rMin, rMax, MinDistanceFromPerimeter, filledSpace, poly, parameters)
-                    arcBoundaries.extend(getArcBoundaries(remainingArcs))
-                    if parameters.get("plotArcsFinal"):
-                        plt.title(f"Total No Arcs: {len(arcBoundaries)}")
-                        plot_geometry([arc for arc in arcBoundaries], changecolor=True)
-                        plot_geometry(poly, 'r')
-                        plt.axis('square')
-                        plt.show()
-                    arcs4gcode.extend(arcBoundaries)
+                        # Start BFS (breadth first search algorithm) to fill the remaining space
+                        remainingArcs, finalFilledSpace = fill_remaining_space(
+                            concentricArcs[-1], rMin, rMax, MinDistanceFromPerimeter, filledSpace, poly, parameters,
+                            cancel_event=cancel_event,
+                        )
+                        if cancel_event is not None and cancel_event.is_set():
+                            cancelled = True
+                            _emit_status("Processing cancelled.")
+                            break
+                        arcBoundaries.extend(getArcBoundaries(remainingArcs))
+                        if parameters.get("plotArcsFinal"):
+                            plt.title(f"Total No Arcs: {len(arcBoundaries)}")
+                            plot_geometry([arc for arc in arcBoundaries], changecolor=True)
+                            plot_geometry(poly, 'r')
+                            plt.axis('square')
+                            _safe_plt_show()
+                        arcs4gcode.extend(arcBoundaries)
 
-                    # Poly finished
-                    remain2FillPercent = (1 - finalFilledSpace.area / poly.area) * 100
-                    if remain2FillPercent > 100 - parameters.get("WarnBelowThisFillingPercentage"):
-                        # layer.failedArcGenPolys.append(poly) # Percentage detection not reliable TODO
-                        warnings.warn(f"layer {idl}: The Overhang Area is only {100 - remain2FillPercent:.0f}% filled with Arcs. Please try again with adapted Parameters: set 'ExtendArcsIntoPerimeter' higher to enlarge small areas. Lower the MaxDistanceFromPerimeter to follow the curvature more precise. Set 'ArcCenterOffset' to 0 to reach delicate areas.")
-                        # plot_geometry(poly)
-                        # plot_geometry(finalFilledSpace, color='b', kwargs={"filled"})
-                        # plt.axis('square')
-                        # plt.show()
+                        # Poly finished
+                        if poly.area > 0:
+                            remain2FillPercent = (1 - finalFilledSpace.area / poly.area) * 100
+                            if remain2FillPercent > 100 - parameters.get("WarnBelowThisFillingPercentage", 90.0):
+                                warnings.warn(f"layer {idl}: The Overhang Area is only {100 - remain2FillPercent:.0f}% filled with Arcs. Please try again with adapted Parameters: set 'ExtendArcsIntoPerimeter' higher to enlarge small areas. Lower the MaxDistanceFromPerimeter to follow the curvature more precise. Set 'ArcCenterOffset' to 0 to reach delicate areas.")
 
-                    # Generate G-code for arc and insert at the beginning of the layer
-                    eSteps = calcESteps(parameters)
-                    for ida, arc in enumerate(arcs4gcode):
-                        if not arc.is_empty:
-                            arcGCode = arc2GCode(arcline=arc, eSteps=eSteps, arcidx=ida, kwargs=parameters)
-                            arcOverhangGCode.append(arcGCode)
-                            if parameters.get("TimeLapseEveryNArcs") > 0:
-                                if ida % parameters.get("TimeLapseEveryNArcs"):
+                        # Generate G-code for arc and insert at the beginning of the layer
+                        eSteps = calcESteps(parameters)
+                        timelapse_n = parameters.get("TimeLapseEveryNArcs", 0) or 0
+                        for ida, arc in enumerate(arcs4gcode):
+                            if not arc.is_empty:
+                                arcGCode = arc2GCode(arcline=arc, eSteps=eSteps, arcidx=ida, kwargs=parameters)
+                                arcOverhangGCode.append(arcGCode)
+                                if timelapse_n > 0 and ida % timelapse_n:
                                     arcOverhangGCode.append("M240\n")
 
+                        modify = True
+                        gcodeWasModified = True
+
+                    if cancelled:
+                        break
+
+                # Apply special cooling settings:
+                if parameters.get("doSpecialCooling") and len(layer.oldpolys) > 0 and gcodeWasModified:
                     modify = True
-                    gcodeWasModified = True
+                    _emit_status(f"Applying special cooling on layer {idl}/{total_layers - 1}")
+                    layer.spotSolidInfill()
+                    layer.makePolysFromSolidInfill(extend=parameters.get("ExtendHilbertIntoPerimeter", 0.0))
+                    if len(layer.solidPolys) > 1:
+                        layer.solidPolys = layer.mergePolys(layer.solidPolys)
+                    allhilbertpts = []
+                    for poly in layer.solidPolys:
+                        prepare(poly)
+                        hilbertpts = layer.createHilbertCurveInPoly(poly)
+                        allhilbertpts.extend(hilbertpts)
+                        if parameters.get("plotEachHilbert"):
+                            plot_geometry(hilbertpts, changecolor=True)
+                            plot_geometry(layer.solidPolys)
+                            plt.title("Debug")
+                            plt.axis('square')
+                            _safe_plt_show()
+                        destroy_prepared(poly)
 
-            # Apply special cooling settings:
-            if parameters.get("doSpecialCooling") and len(layer.oldpolys) > 0 and gcodeWasModified:
-                modify = True
-                print("oldpolys found in layer:", idl)
-                layer.spotSolidInfill()
-                layer.makePolysFromSolidInfill(extend=parameters.get("ExtendHilbertIntoPerimeter"))
-                if len(layer.solidPolys) > 1:
-                    layer.solidPolys = layer.mergePolys(layer.solidPolys)
-                allhilbertpts = []
-                for poly in layer.solidPolys:
-                    prepare(poly)
-                    hilbertpts = layer.createHilbertCurveInPoly(poly)
-                    allhilbertpts.extend(hilbertpts)
-                    if parameters.get("plotEachHilbert"):
-                        plot_geometry(hilbertpts, changecolor=True)
-                        plot_geometry(layer.solidPolys)
-                        plt.title("Debug")
-                        plt.axis('square')
-                        plt.show()
-                    destroy_prepared(poly)
-
-            if modify:
-                modifiedlayer = Layer([], parameters, idl)
-                isInjected = False
-                hilbertIsInjected = False
-                curPrintSpeed = "G1 F600"
-                messedWithSpeed = False
-                messedWithFan = False
-                if gcodeWasModified:
-                    layer.prepareDeletion(featurename=getSlicerSpecificName(";TYPE:Bridge infill"), polys=layer.validpolys)
-                    if len(layer.oldpolys) > 0 and parameters.get("doSpecialCooling"):
-                        layer.prepareDeletion(featurename=getSlicerSpecificName(";TYPE:Solid infill"), polys=layer.oldpolys)
-                # print("FEATURES:", [(f[0], f[2]) for f in layer.features])
-                injectionStart = None
-                print("modifying GCode")
-                for idline, line in enumerate(layer.lines):
-                    if layer.validpolys:
-                        if ";TYPE" in line and not isInjected:  # Inject arcs at the very start
-                            injectionStart = idline
-                            modifiedlayer.lines.append(";TYPE:Arc infill\n")
-                            if parameters.get("UseCustomArcTemp", False):
-                                # Wait for the custom temperature before beginning arcs.
-                                modifiedlayer.lines.append(f"M109 S{parameters.get('CustomArcTemp')} ; Wait for custom arc temp\n")
-                            modifiedlayer.lines.append(f"M106 S{parameters.get('ArcFanSpeed')}\n")
-                            for overhangline in arcOverhangGCode:
-                                for arcline in overhangline:
-                                    for cmdline in arcline:
-                                        modifiedlayer.lines.append(cmdline)
-                            isInjected = True
-                            # Travel to restored pre-injected tool position
-                            for id in reversed(range(injectionStart)):
-                                if "G1 X" in layer.lines[id]:  # TODO: should find changes to Z instead of ignoring them
-                                    modifiedlayer.lines.append(retractGCode(retract=True, kwargs=parameters))  # Retract
-                                    modifiedlayer.lines.append(line2TravelMove(layer.lines[id], parameters, ignoreZ=True))  # Travel
-                                    modifiedlayer.lines.append(retractGCode(retract=False, kwargs=parameters))  # Extrude
-                                    break
-                            if parameters.get("UseCustomArcTemp", False):
-                                # Restore the normal temperature after arcs are printed.
-                                modifiedlayer.lines.append(f"M109 S{parameters.get(getSlicerSpecificName("temperature"))} ; Restore normal temperature\n")
-                    if layer.oldpolys and parameters.get("doSpecialCooling"):
-                        if getSlicerSpecificName(";TYPE:Solid infill") in line and not hilbertIsInjected:  # Startpoint of solid infill: print all hilberts from here.
-                            hilbertIsInjected = True
-                            injectionStart = idline
-                            modifiedlayer.lines.append(getSlicerSpecificName(";TYPE:Solid infill") + "\n")
-                            modifiedlayer.lines.append(f"M106 S{parameters.get('aboveArcsFanSpeed')}\n")
-                            hilbertGCode = hilbert2GCode(allhilbertpts, parameters, layer.height)
-                            modifiedlayer.lines.extend(hilbertGCode)
-                            # Add restored pre-injected tool position
-                            for id in reversed(range(injectionStart)):
-                                if "G1 X" in layer.lines[id]:  # TODO: should find changes to Z instead of ignoring them
-                                    modifiedlayer.lines.append(retractGCode(retract=True, kwargs=parameters))  # Retract
-                                    modifiedlayer.lines.append(line2TravelMove(layer.lines[id], parameters, ignoreZ=True))  # Travel
-                                    modifiedlayer.lines.append(retractGCode(retract=False, kwargs=parameters))  # Extrude
-                                    break
-                    if "G1 F" in line.split(";", 1)[0]:  # Special block-speed-command
-                        curPrintSpeed = line
-                    if layer.exportThisLine(idline - 1):  # Subtract 1 because there's a disconnect between line IDs here and line IDs when calculating which lines to delete. Should fix TODO
-                        if layer.isClose2Bridging(line, parameters.get("CoolingSettingDetectionDistance")):
-                            if not messedWithFan:
-                                modifiedlayer.lines.append(f"M106 S{parameters.get('aboveArcsFanSpeed')}\n")
-                                messedWithFan = True
-                            modline = line.strip("\n") + f" F{parameters.get('aboveArcsPerimeterPrintSpeed')}\n"
-                            modifiedlayer.lines.append(modline)
-                            messedWithSpeed = True
-                        else:
-                            if messedWithFan and not parameters.get("applyAboveFanSpeedToWholeLayer"):
-                                modifiedlayer.lines.append(f"M106 S{layer.fansetting:.0f}\n")
-                                messedWithFan = False
-                            if messedWithSpeed:
-                                modifiedlayer.lines.append(curPrintSpeed)
-                                messedWithSpeed = False
-                            modifiedlayer.lines.append(line)
-                if messedWithFan:
-                    modifiedlayer.lines.append(f"M106 S{layer.fansetting:.0f}\n")
+                if modify:
+                    modifiedlayer = Layer([], parameters, idl)
+                    modifiedlayer.z = layer.z
+                    modifiedlayer.height = layer.height
+                    modifiedlayer.fansetting = layer.fansetting
+                    isInjected = False
+                    hilbertIsInjected = False
+                    curPrintSpeed = "G1 F600"
+                    messedWithSpeed = False
                     messedWithFan = False
-                modifiedlayer.extract_features()
-                modifiedlayer.indexedOverhangPerimeters = layer.indexedOverhangPerimeters
-                layerobjs[idl] = modifiedlayer  # Overwrite the infos
-    
-    if gcodeWasModified:
-        overwrite = True
-        if parameters.get("Path2Output"):
-            path2GCode = parameters.get("Path2Output")
-            overwrite = False
-        f = open(path2GCode, "w", encoding="UTF-8")
-        if overwrite:
-            print("overwriting file")
-        else:
-            print("write to", path2GCode)
-        for layer in layerobjs:
-            f.writelines(layer.lines)
-        f.close()
-    else:
-        if numOverhangs > 0:
-            print(f"Found {numOverhangs} overhangs, but no arcs could be generated due to unusual geometry.")
-        else:
-            print(f"Analysed {len(layerobjs)} Layers, but no matching overhangs found -> no arcs generated. If unexpected: look if restricting settings like 'minArea' or 'MinBridgeLength' are correct.")
-    # os.startfile(path2GCode, 'open')
-    print("Script execution complete.")
+                    if gcodeWasModified:
+                        layer.prepareDeletion(featurename=getSlicerSpecificName(";TYPE:Bridge infill"), polys=layer.validpolys)
+                        if len(layer.oldpolys) > 0 and parameters.get("doSpecialCooling"):
+                            layer.prepareDeletion(featurename=getSlicerSpecificName(";TYPE:Solid infill"), polys=layer.oldpolys)
+                    injectionStart = None
+                    print("modifying GCode")
+                    for idline, line in enumerate(layer.lines):
+                        if layer.validpolys:
+                            if ";TYPE" in line and not isInjected:  # Inject arcs at the very start
+                                injectionStart = idline
+                                modifiedlayer.lines.append(";TYPE:Arc infill\n")
+                                if parameters.get("UseCustomArcTemp", False):
+                                    modifiedlayer.lines.append(f"M109 S{parameters.get('CustomArcTemp')} ; Wait for custom arc temp\n")
+                                modifiedlayer.lines.append(f"M106 S{parameters.get('ArcFanSpeed', 255)}\n")
+                                for overhangline in arcOverhangGCode:
+                                    if isinstance(overhangline, str):
+                                        modifiedlayer.lines.append(overhangline)
+                                    else:
+                                        modifiedlayer.lines.extend(overhangline)
+                                isInjected = True
+                                # Travel to restored pre-injected tool position
+                                for id in reversed(range(injectionStart)):
+                                    if "G1 X" in layer.lines[id]:
+                                        modifiedlayer.lines.append(retractGCode(retract=True, kwargs=parameters))
+                                        modifiedlayer.lines.append(line2TravelMove(layer.lines[id], parameters, ignoreZ=True))
+                                        modifiedlayer.lines.append(retractGCode(retract=False, kwargs=parameters))
+                                        break
+                                if parameters.get("UseCustomArcTemp", False):
+                                    modifiedlayer.lines.append(f"M109 S{parameters.get(getSlicerSpecificName('temperature'))} ; Restore normal temperature\n")
+                        if layer.oldpolys and parameters.get("doSpecialCooling"):
+                            if getSlicerSpecificName(";TYPE:Solid infill") in line and not hilbertIsInjected:
+                                hilbertIsInjected = True
+                                injectionStart = idline
+                                modifiedlayer.lines.append(getSlicerSpecificName(";TYPE:Solid infill") + "\n")
+                                modifiedlayer.lines.append(f"M106 S{parameters.get('aboveArcsFanSpeed', 25)}\n")
+                                hilbertGCode = hilbert2GCode(allhilbertpts, parameters, layer.height)
+                                modifiedlayer.lines.extend(hilbertGCode)
+                                for id in reversed(range(injectionStart)):
+                                    if "G1 X" in layer.lines[id]:
+                                        modifiedlayer.lines.append(retractGCode(retract=True, kwargs=parameters))
+                                        modifiedlayer.lines.append(line2TravelMove(layer.lines[id], parameters, ignoreZ=True))
+                                        modifiedlayer.lines.append(retractGCode(retract=False, kwargs=parameters))
+                                        break
+                        if "G1 F" in line.split(";", 1)[0]:
+                            curPrintSpeed = line
+                        if layer.exportThisLine(idline - 1):
+                            if layer.isClose2Bridging(line, parameters.get("CoolingSettingDetectionDistance", 5.0)):
+                                if not messedWithFan:
+                                    modifiedlayer.lines.append(f"M106 S{parameters.get('aboveArcsFanSpeed', 25)}\n")
+                                    messedWithFan = True
+                                modline = line.strip("\n") + f" F{parameters.get('aboveArcsPerimeterPrintSpeed', 180)}\n"
+                                modifiedlayer.lines.append(modline)
+                                messedWithSpeed = True
+                            else:
+                                if messedWithFan and not parameters.get("applyAboveFanSpeedToWholeLayer", True):
+                                    modifiedlayer.lines.append(f"M106 S{layer.fansetting:.0f}\n")
+                                    messedWithFan = False
+                                if messedWithSpeed:
+                                    modifiedlayer.lines.append(curPrintSpeed)
+                                    messedWithSpeed = False
+                                modifiedlayer.lines.append(line)
+                    if messedWithFan:
+                        modifiedlayer.lines.append(f"M106 S{layer.fansetting:.0f}\n")
+                        messedWithFan = False
+                    modifiedlayer.extract_features()
+                    modifiedlayer.indexedOverhangPerimeters = layer.indexedOverhangPerimeters
+                    layerobjs[idl] = modifiedlayer  # Overwrite the infos
+
+            if on_layer_processed is not None:
+                on_layer_processed(idl, total_layers, layerobjs[idl].lines, modify, layerobjs[idl].z)
+
+        output_path = path2GCode
+        if not cancelled and gcodeWasModified and write_output:
+            overwrite = True
+            if parameters.get("Path2Output"):
+                output_path = parameters.get("Path2Output")
+                overwrite = False
+            with open(output_path, "w", encoding="UTF-8") as f:
+                if overwrite:
+                    _emit_status("overwriting file")
+                else:
+                    _emit_status(f"write to {output_path}")
+                for layer in layerobjs:
+                    f.writelines(layer.lines)
+        elif not cancelled and not gcodeWasModified:
+            if numOverhangs > 0:
+                _emit_status(f"Found {numOverhangs} overhangs, but no arcs could be generated due to unusual geometry.")
+            else:
+                _emit_status(f"Analysed {len(layerobjs)} Layers, but no matching overhangs found -> no arcs generated. If unexpected: look if restricting settings like 'minArea' or 'MinBridgeLength' are correct.")
+        if not cancelled:
+            _emit_status("Script execution complete.")
+
+        return {
+            "modified": gcodeWasModified,
+            "cancelled": cancelled,
+            "num_overhangs": numOverhangs,
+            "num_layers": len(layerobjs),
+            "output_path": output_path,
+            "layers": [layer.lines for layer in layerobjs],
+        }
+    finally:
+        if not gCodeFileStream.closed:
+            gCodeFileStream.close()
+        _interactive_mode = prev_interactive
+        _warning_callback = prev_warning_cb
 
 ################################# HELPER FUNCTIONS GCode->Polygon #################################
 ###################################################################################################
@@ -614,7 +754,8 @@ def isTravelMove(line: str) -> bool:
 class Layer():
     def __init__(self,lines:list=[],kwargs:dict={},layernumber:int=-1)->None:
         self.allowedSpacePolygon=kwargs.get("AllowedSpaceForArcs")
-        prepare(self.allowedSpacePolygon)
+        if self.allowedSpacePolygon is not None:
+            prepare(self.allowedSpacePolygon)
         self.lines=lines
         self.layernumber=layernumber
         self.z=kwargs.get("z",None)
@@ -798,7 +939,7 @@ class Layer():
                     plt.title("Start-Geometry")
                     plt.legend(["Poly4ArcOverhang", "External Perimeter prev Layer", "StartLine for Arc Generation"])
                     plt.axis('square')
-                    plt.show()
+                    _safe_plt_show()
                 
                 return startLineString, boundaryLineString
         
@@ -933,7 +1074,7 @@ class Layer():
                 plot_geometry(self.sinfills, "g")  # Plot the LineString in green
                 plt.axis('square')
                 plt.title('Detected Solid Infill Polys')
-                plt.show()
+                _safe_plt_show()
 
     def verifySolidInfillPts(self, infillpts: list) -> bool:
         """Verify solid infill points by checking if any are within the desired polygon locations."""
@@ -964,7 +1105,7 @@ class Layer():
                 plot_geometry(infillPoly)  # Plot the polygon
                 plot_geometry(infillLS, "g")  # Plot the LineString in green
                 plt.axis('square')
-                plt.show()
+                _safe_plt_show()
 
     def getOverhangPerimeterLineStrings(self):
         """Extract and return overhang perimeter LineStrings from G-code features."""
@@ -981,8 +1122,8 @@ class Layer():
             if self.parameters.get("PrintDebugVerification"):
                 print(f"Layer {self.layernumber}: {len(overhangs.geometries)} Overhangs found")
             
-            if not self.allowedSpacePolygon:
-                input(f"Layer {self.layernumber}: no allowed space Polygon provided to layer obj, unable to run script. Press Enter.")
+            if not self.allowedSpacePolygon and self.parameters.get("CheckForAllowedSpace"):
+                _pause_if_interactive(f"Layer {self.layernumber}: no allowed space Polygon provided to layer obj, unable to run script. Press Enter.")
                 raise ValueError(f"Layer {self.layernumber}: no allowed space Polygon provided to layer obj")
             
             if self.parameters.get("PrintDebugVerification"):
@@ -1210,11 +1351,11 @@ class Arc():
                 return linemerge(MultiLineString(geoms))  # Merge multiple LineStrings
             else:
                 print(trueArc)
-                input(f"ArcBoundary merging Error. Arc is of geometry type {trueArc.__class__.__name__}. Unable to run script. Press Enter.")
+                _pause_if_interactive(f"ArcBoundary merging Error. Arc is of geometry type {trueArc.__class__.__name__}. Unable to run script. Press Enter.")
                 raise ValueError("ArcBoundary merging Error")
         else:
             print(trueArc)
-            input(f"ArcBoundary merging Error. Arc is of geometry type {trueArc.__class__.__name__}. Unable to run script. Press Enter.")
+            _pause_if_interactive(f"ArcBoundary merging Error. Arc is of geometry type {trueArc.__class__.__name__}. Unable to run script. Press Enter.")
             raise ValueError("ArcBoundary merging Error")
 
     def generateConcentricArc(self, startpt: Point, remainingSpace: Polygon) -> Polygon:
@@ -1247,18 +1388,20 @@ class BridgeInfill():
 ################################# HELPER FUNCITONS Polygon->Arc #################################
 #################################################################################################
 
-def fill_remaining_space(last_arc: Arc, r_min: float, r_max: float, min_distance_from_perimeter: float, filled_space: Polygon, poly: Polygon, parameters: dict):
+def fill_remaining_space(last_arc: Arc, r_min: float, r_max: float, min_distance_from_perimeter: float, filled_space: Polygon, poly: Polygon, parameters: dict, cancel_event: Optional[threading.Event] = None):
     """Fill the remaining space with concentric arcs until the minimum distance is reached."""
     arcs = []
-    allowedRetries = parameters.get("AllowedArcRetries")
+    allowedRetries = parameters.get("AllowedArcRetries", 0)
     failureCount = 0
 
     text = "Recursion not needed to fill space."
-    for id in range(parameters.get("SafetyBreak_MaxArcNumber")):
-        remaining_space = difference(poly, buffer(filled_space, parameters.get("ArcWidth") / 2))  # Calculate remaining space
+    for id in range(parameters.get("SafetyBreak_MaxArcNumber", 2000)):
+        if cancel_event is not None and cancel_event.is_set():
+            break
+        remaining_space = difference(poly, buffer(filled_space, parameters.get("ArcWidth", 0.38) / 2))  # Calculate remaining space
         farthest_points, longest_distances, bisectors = get_farthest_points(filled_space.boundary, poly, allowedRetries + 1)  # Find the farthest point
 
-        if farthest_points.size == 0 or longest_distances[failureCount] < min_distance_from_perimeter:
+        if farthest_points is None or farthest_points.size == 0 or longest_distances[failureCount] < min_distance_from_perimeter:
             break  # Stop if no valid point or distance is too small
         
         # Move in the direction of the angle bisector defined by the furthest point and its neighbors
@@ -1286,11 +1429,11 @@ def fill_remaining_space(last_arc: Arc, r_min: float, r_max: float, min_distance
             plot_geometry(filled_space, 'g', filled=True)
             plot_geometry(poly, 'r')
             plt.axis('square')
-            plt.show()
+            _safe_plt_show()
 
     print(text)
 
-    return arcs, buffer(filled_space, parameters.get("ArcWidth") / 2)
+    return arcs, buffer(filled_space, parameters.get("ArcWidth", 0.38) / 2)
 
 def midpoint(p1: Point, p2: Point) -> Point:
     """Calculate the midpoint between two points."""
@@ -1311,7 +1454,7 @@ def getStartPtOnLS(ls: LineString, kwargs: dict = {}, choseRandom: bool = False)
 
     if len(ls.coords) < 2:
         warnings.warn("Start LineString with <2 Points invalid")
-        input("Can not run script, gcode unmodified. Press Enter")
+        _pause_if_interactive("Can not run script, gcode unmodified. Press Enter")
         raise ValueError("Start LineString with <2 Points invalid")
 
     if len(ls.coords) == 2:
@@ -1557,9 +1700,10 @@ def getArcBoundaries(concentricArcs: list) -> list:
 
 def readSettingsFromGCode2dict(gcodeLines: list, fallbackValuesDict: dict) -> dict:
     """Extract slicer settings from G-code lines into a dictionary."""
-    gCodeSettingDict = fallbackValuesDict  # Start with fallback values
+    gCodeSettingDict = dict(fallbackValuesDict)  # Start with fallback values
     isSetting = False
     global slicer
+    slicer = None
 
     for line in gcodeLines:
         if slicer is None:
@@ -1573,7 +1717,7 @@ def readSettingsFromGCode2dict(gcodeLines: list, fallbackValuesDict: dict) -> di
                 key, value = line.split('=', 1)
                 key = key.strip()
                 value = value.strip()
-                internal_key = _SLICER_SETTINGS_MAP.get(slicer).get(key)
+                internal_key = _SLICER_SETTINGS_MAP.get(slicer, {}).get(key)
                 if internal_key and value:
                     try:
                         gCodeSettingDict[internal_key] = literal_eval(value)
@@ -1582,7 +1726,7 @@ def readSettingsFromGCode2dict(gcodeLines: list, fallbackValuesDict: dict) -> di
     
     if slicer is None:
         warnings.warn("No slicer detected. Please make sure your slicer can be detected by the script.")
-        sys.exit(0)
+        raise ValueError("No slicer detected. Supported slicers: " + ", ".join(_SLICER_INDICATORS.values()))
 
     isWarned = False
     for key, val in gCodeSettingDict.items():
@@ -1609,7 +1753,7 @@ def checkforNecesarrySettings(gCodeSettingDict: dict) -> bool:
         warnings.warn(f"Script only works with relative e-distances enabled in {slicer}. Change accordingly.")
         return False
     if gCodeSettingDict.get("extrusion_width") < 0.001 or gCodeSettingDict.get("perimeter_extrusion_width") < 0.001 or gCodeSettingDict.get("solid_infill_extrusion_width") < 0.001:
-        warnings.warn(f"Script only works with {getSlicerSpecificName("extrusion_width")}, {getSlicerSpecificName("perimeter_extrusion_width")}, and {getSlicerSpecificName("solid_infill_extrusion_width")} > 0. Change in {slicer} accordingly.")
+        warnings.warn(f"Script only works with {getSlicerSpecificName('extrusion_width')}, {getSlicerSpecificName('perimeter_extrusion_width')}, and {getSlicerSpecificName('solid_infill_extrusion_width')} > 0. Change in {slicer} accordingly.")
         return False
     if not gCodeSettingDict.get("overhangs"):
         warnings.warn(f"Overhang detection disabled in {slicer}. Activate for script success!")
@@ -1743,7 +1887,10 @@ def line2TravelMove(line: str, parameters: dict, ignoreZ: bool = False) -> str:
     return line
 
 def _warning(message,category = UserWarning, filename = '', lineno = -1,*args, **kwargs):
-    print(f"{filename}:{lineno}: {message}")
+    formatted = f"{filename}:{lineno}: {message}"
+    print(formatted)
+    if _warning_callback is not None:
+        _warning_callback(str(message))
 warnings.showwarning = _warning
 
 ################################# MAIN EXECUTION #################################
@@ -1779,7 +1926,7 @@ if __name__ == "__main__":
     # Call the main function with the arguments
     exitCode = 0
     try:
-        main(gCodeFileStream, path2GCode, json_settings)
+        main(gCodeFileStream, path2GCode, json_settings, skip_input=skipInput)
     except Exception as e:
         traceback.print_exc()
         print(f"Error: {str(e)}.")
