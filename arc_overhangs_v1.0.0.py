@@ -1833,7 +1833,7 @@ def p2GCode(p: Point, E=0, **kwargs) -> str:
     line = f"G1 X{p.x:.6} Y{p.y:.6} "  # Start G-code line with X and Y coordinates
     line += "E0" if E == 0 else f"E{E:.7f}"  # Add extrusion value (E) if specified
     if kwargs.get('F'):
-        line += f" F{kwargs.get('F'):0d}"  # Add feed rate (F) if provided
+        line += f" F{kwargs.get('F'):0f}"  # Add feed rate (F) if provided
     line += '\n'  # End line with a newline character
     return line
 
