@@ -341,6 +341,7 @@ def main(
     json_settings,
     *,
     on_layer_processed: Optional[Callable[[int, int, List[str], bool, Optional[float]], None]] = None,
+    on_layer_started: Optional[Callable[[int, int, Optional[float]], None]] = None,
     on_layers_initialized: Optional[Callable[[List[List[str]]], None]] = None,
     on_status: Optional[Callable[[str], None]] = None,
     on_warning: Optional[Callable[[str], None]] = None,
@@ -412,6 +413,9 @@ def main(
                 cancelled = True
                 _emit_status("Processing cancelled.")
                 break
+
+            if on_layer_started is not None:
+                on_layer_started(idl, total_layers, layer.z)
 
             modify = False
             if idl >= 2:
@@ -1770,7 +1774,7 @@ def readSettingsFromGCode2dict(gcodeLines: list, fallbackValuesDict: dict) -> di
     
     if slicer is None:
         warnings.warn("No slicer detected. Please make sure your slicer can be detected by the script.")
-        raise ValueError("No slicer detected. Supported slicers: " + ", ".join(_SLICER_INDICATORS.values()))
+        raise ValueError("No slicer detected. Supported slicers: " + ", ".join(f"{b}" for _a, b in _SLICER_INDICATORS))
 
     isWarned = False
     for key, val in gCodeSettingDict.items():

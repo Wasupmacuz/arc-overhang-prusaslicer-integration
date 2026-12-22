@@ -1,7 +1,7 @@
 {
     "General Settings": {
         "Path2Output": {
-            "value": "C:/Users/default.CC09962/Downloads/output.gcode",
+            "value": "D:/Downloads/output.gcode",
             "description": "Leave empty to overwrite the file or write to a new file. Full path required.",
             "name": "Output Path"
         },
@@ -158,7 +158,7 @@
             "step_size": 0.1
         },
         "ReplaceInternalBridging": {
-            "value": false,
+            "value": true,
             "description": "If true, will replace bridging that goes over external perimeters but does not have overhang perimeters nearby.",
             "name": "Replace Internal Bridging"
         },

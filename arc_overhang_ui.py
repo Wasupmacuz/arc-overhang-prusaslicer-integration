@@ -49,14 +49,16 @@ def _load_arc_backend():
 
 
 class ArcGenerationWorker(QObject):
-    """Background worker that runs arc_overhangs_v1.0.0.py and streams live previews."""
+    """Background worker that runs arc_overhangs_v1.0.0.py and streams incremental layer patches."""
 
-    previewUpdated = pyqtSignal(object, object, int, object)
-    progressUpdated = pyqtSignal(int, int)
+    layerPatched = pyqtSignal(object, object)
+    progressUpdated = pyqtSignal(int, int, object)
     statusUpdated = pyqtSignal(str)
     warningReceived = pyqtSignal(str)
     finished = pyqtSignal(dict)
     failed = pyqtSignal(str)
+
+    _PROGRESS_INTERVAL_S = 0.05  # ~20 Hz max for smooth non-blocking layer tracking
 
     def __init__(self, input_path, settings_data, backend_module):
         super().__init__()
@@ -64,40 +66,41 @@ class ArcGenerationWorker(QObject):
         self.settings_data = copy.deepcopy(settings_data)
         self._backend = backend_module
         self._cancel_event = threading.Event()
-        self._layer_bytes = []
-        self._last_preview_emit = 0.0
-        self._preview_dirty = False
+        self._last_progress_emit = 0.0
 
     def cancel(self):
         self._cancel_event.set()
 
-    def _emit_live_preview(self, force=False):
+    def _maybe_emit_progress(self, current, total, z, force=False):
         now = time.monotonic()
-        if not force and (now - self._last_preview_emit) < 0.08:
-            self._preview_dirty = True
+        if not force and (now - self._last_progress_emit) < self._PROGRESS_INTERVAL_S:
             return
-        if not self._layer_bytes:
-            return
-        buf = bytearray()
-        for chunk in self._layer_bytes:
-            buf.extend(chunk)
+        self._last_progress_emit = now
+        self.progressUpdated.emit(current, total, z)
+
+    def _parse_single_layer_nodes(self, lines):
+        raw_bytes = "".join(lines).encode('utf-8')
+        buf = bytearray(raw_bytes)
         raw = np.frombuffer(buf, dtype=np.uint8)
-        nodes, layer_end, num_layers, centroid = parse_gcode_bytes(raw)
-        if nodes is not None and num_layers > 0 and len(layer_end) > 0:
-            self.previewUpdated.emit(nodes, layer_end, num_layers, centroid)
-        self._last_preview_emit = time.monotonic()
-        self._preview_dirty = False
+        nodes, _, _, _, seg_count, pt_count, _ = _parse_gcode_bytes_numba(raw)
+        if pt_count == 0 or seg_count == 0 or nodes.shape[0] < 2:
+            return None
+        return nodes.copy()
 
     @pyqtSlot()
     def run(self):
-        def _on_layers_initialized(layers):
-            self._layer_bytes = ["".join(layer_lines).encode('utf-8') for layer_lines in layers]
+        def _on_layer_started(layer_idx, total_layers, z):
+            self._maybe_emit_progress(layer_idx + 1, total_layers, z, force=False)
 
         def _on_layer_processed(layer_idx, total_layers, lines, was_modified, z):
-            self.progressUpdated.emit(layer_idx + 1, total_layers)
-            if was_modified and 0 <= layer_idx < len(self._layer_bytes):
-                self._layer_bytes[layer_idx] = "".join(lines).encode('utf-8')
-                self._emit_live_preview(force=False)
+            is_last = (layer_idx + 1 >= total_layers)
+            if was_modified:
+                self._maybe_emit_progress(layer_idx + 1, total_layers, z, force=True)
+                patch_nodes = self._parse_single_layer_nodes(lines)
+                if patch_nodes is not None:
+                    self.layerPatched.emit(z, patch_nodes)
+            else:
+                self._maybe_emit_progress(layer_idx + 1, total_layers, z, force=is_last)
 
         def _on_status(msg):
             self.statusUpdated.emit(msg)
@@ -111,7 +114,7 @@ class ArcGenerationWorker(QObject):
                     stream,
                     self.input_path,
                     self.settings_data,
-                    on_layers_initialized=_on_layers_initialized,
+                    on_layer_started=_on_layer_started,
                     on_layer_processed=_on_layer_processed,
                     on_status=_on_status,
                     on_warning=_on_warning,
@@ -119,8 +122,6 @@ class ArcGenerationWorker(QObject):
                     write_output=False,
                     skip_input=True,
                 )
-            if self._preview_dirty and not result.get('cancelled', False):
-                self._emit_live_preview(force=True)
             self.finished.emit(result)
         except Exception as e:
             traceback.print_exc()
@@ -326,7 +327,13 @@ class GCodeCapsuleItem(GLGraphicsItem):
         self._layer_end = None
         self.num_layers = 0
         self.visible_count = 0
+        self._max_layer_idx = -1
         self._upload_pending = False
+
+        # Per-layer incremental patch buffers: layer_idx -> [vbo, instance_count, cap_bytes]
+        self._layer_patches = {}
+        self._pending_patches = {}
+        self._obsolete_vbos = []
 
         self._program = None
         self._vao = None
@@ -337,27 +344,63 @@ class GCodeCapsuleItem(GLGraphicsItem):
         self._u_sides = -1
         self._max_buffer_bytes = 0
 
-    def set_gcode_data(self, nodes, layer_end, num_layers, radius=0.44):
+    def set_gcode_data(self, nodes, layer_end, num_layers, radius=0.44, max_layer=None):
+        self.clear_layer_patches(request_update=False)
         self._nodes = nodes
         self._layer_end = layer_end
         self.num_layers = int(num_layers)
         self.radius = float(radius)
-        self.visible_count = int(layer_end[-1]) if layer_end is not None and len(layer_end) > 0 else 0
+        if max_layer is None:
+            self._max_layer_idx = self.num_layers - 1
+            self.visible_count = int(layer_end[-1]) if layer_end is not None and len(layer_end) > 0 else 0
+        else:
+            self._set_max_layer_internal(max_layer)
         self._upload_pending = True
         self.update()
 
-    def set_max_layer(self, layer_idx):
+    def _set_max_layer_internal(self, layer_idx):
         if self._layer_end is None or self.num_layers <= 0:
+            self._max_layer_idx = -1
             self.visible_count = 0
-            return
+            return False
         idx = int(round(layer_idx))
         if idx < 0:
-            self.visible_count = 0
+            new_idx = -1
+            new_count = 0
         elif idx >= self.num_layers:
-            self.visible_count = int(self._layer_end[-1])
+            new_idx = self.num_layers - 1
+            new_count = int(self._layer_end[-1])
         else:
-            self.visible_count = int(self._layer_end[idx])
+            new_idx = idx
+            new_count = int(self._layer_end[idx])
+        if new_idx == self._max_layer_idx and new_count == self.visible_count:
+            return False
+        self._max_layer_idx = new_idx
+        self.visible_count = new_count
+        return True
+
+    def set_max_layer(self, layer_idx):
+        if self._set_max_layer_internal(layer_idx):
+            self.update()
+
+    def set_layer_patch(self, layer_idx, patch_nodes, max_layer=None):
+        """Queue an incremental per-layer replacement VBO upload without touching the base VBO."""
+        lid = int(layer_idx)
+        if lid < 0 or lid >= self.num_layers or patch_nodes is None or patch_nodes.shape[0] < 2:
+            return
+        self._pending_patches[lid] = np.ascontiguousarray(patch_nodes, dtype=np.float32)
+        if max_layer is not None:
+            self._set_max_layer_internal(max_layer)
         self.update()
+
+    def clear_layer_patches(self, request_update=True):
+        for entry in self._layer_patches.values():
+            if entry[0] is not None:
+                self._obsolete_vbos.append(entry[0])
+        self._layer_patches.clear()
+        self._pending_patches.clear()
+        if request_update:
+            self.update()
 
     def _compile_shader(self):
         vs = GL.glCreateShader(GL.GL_VERTEX_SHADER)
@@ -432,17 +475,51 @@ class GCodeCapsuleItem(GLGraphicsItem):
         GL.glBufferSubData(GL.GL_ARRAY_BUFFER, 16 + node_bytes, 16, sentinel)
         GL.glBindBuffer(GL.GL_ARRAY_BUFFER, 0)
 
+    def _flush_pending_patches(self):
+        if self._obsolete_vbos:
+            GL.glDeleteBuffers(len(self._obsolete_vbos), self._obsolete_vbos)
+            self._obsolete_vbos.clear()
+        if not self._pending_patches:
+            return
+        sentinel = np.array([[0.0, 0.0, 0.0, -1.0]], dtype=np.float32)
+        for lid, pnodes in self._pending_patches.items():
+            node_bytes = pnodes.nbytes
+            total_bytes = node_bytes + 32
+            existing = self._layer_patches.get(lid)
+            if existing is None:
+                vbo = int(GL.glGenBuffers(1))
+                cap_bytes = 0
+            else:
+                vbo, _, cap_bytes = existing
+            GL.glBindBuffer(GL.GL_ARRAY_BUFFER, vbo)
+            if total_bytes > cap_bytes:
+                GL.glBufferData(GL.GL_ARRAY_BUFFER, total_bytes, None, GL.GL_DYNAMIC_DRAW)
+                cap_bytes = total_bytes
+            GL.glBufferSubData(GL.GL_ARRAY_BUFFER, 0, 16, sentinel)
+            GL.glBufferSubData(GL.GL_ARRAY_BUFFER, 16, node_bytes, pnodes)
+            GL.glBufferSubData(GL.GL_ARRAY_BUFFER, 16 + node_bytes, 16, sentinel)
+            self._layer_patches[lid] = [vbo, int(pnodes.shape[0]) - 1, cap_bytes]
+        GL.glBindBuffer(GL.GL_ARRAY_BUFFER, 0)
+        self._pending_patches.clear()
+
+    def _bind_vbo_attribs(self, vbo, start_inst=0):
+        GL.glBindBuffer(GL.GL_ARRAY_BUFFER, vbo)
+        base = start_inst * 16
+        for loc in range(4):
+            GL.glVertexAttribPointer(loc, 4, GL.GL_FLOAT, GL.GL_FALSE, 16, ctypes.c_void_p(base + loc * 16))
+
     def paint(self):
-        if self._nodes is None or self.visible_count <= 0:
-            if self._upload_pending and self._nodes is not None:
-                self._ensure_gl()
-                self._upload_nodes()
+        if self._nodes is None:
             return
 
         self.setupGLState()
         self._ensure_gl()
         if self._upload_pending:
             self._upload_nodes()
+        self._flush_pending_patches()
+
+        if self.visible_count <= 0 and not self._layer_patches:
+            return
 
         mvp_mat = np.array(self.mvpMatrix().data(), dtype=np.float32)
         normal_mat = np.array(self.modelViewMatrix().normalMatrix().data(), dtype=np.float32)
@@ -453,15 +530,66 @@ class GCodeCapsuleItem(GLGraphicsItem):
         GL.glUniform1f(self._u_radius, self.radius)
         GL.glUniform1i(self._u_sides, self.sides)
 
+        vert_count = 2 * (self.sides + 1)
         GL.glBindVertexArray(self._vao)
-        GL.glDrawArraysInstanced(GL.GL_TRIANGLE_STRIP, 0, 2 * (self.sides + 1), self.visible_count)
+
+        if not self._layer_patches:
+            # Fast single-draw-call path for normal viewing
+            if self.visible_count > 0:
+                self._bind_vbo_attribs(self._vbo, 0)
+                GL.glDrawArraysInstanced(GL.GL_TRIANGLE_STRIP, 0, vert_count, self.visible_count)
+        else:
+            # Draw non-patched base VBO slices without copying/re-uploading the base buffer
+            active_lids = sorted(lid for lid in self._layer_patches if lid <= self._max_layer_idx)
+            skip_ranges = []
+            for lid in active_lids:
+                if lid < len(self._layer_end):
+                    s = 0 if lid == 0 else int(self._layer_end[lid - 1])
+                    e = int(self._layer_end[lid])
+                    if e > s:
+                        skip_ranges.append((s, e))
+
+            cursor = 0
+            limit = self.visible_count
+            if limit > 0:
+                for s, e in skip_ranges:
+                    if s >= limit:
+                        break
+                    if s > cursor:
+                        self._bind_vbo_attribs(self._vbo, cursor)
+                        GL.glDrawArraysInstanced(GL.GL_TRIANGLE_STRIP, 0, vert_count, s - cursor)
+                    if e > cursor:
+                        cursor = e
+                if cursor < limit:
+                    self._bind_vbo_attribs(self._vbo, cursor)
+                    GL.glDrawArraysInstanced(GL.GL_TRIANGLE_STRIP, 0, vert_count, limit - cursor)
+
+            # Draw only the small patched layer VBOs
+            for lid in active_lids:
+                vbo, count, _ = self._layer_patches[lid]
+                if count > 0:
+                    self._bind_vbo_attribs(vbo, 0)
+                    GL.glDrawArraysInstanced(GL.GL_TRIANGLE_STRIP, 0, vert_count, count)
+
+        GL.glBindBuffer(GL.GL_ARRAY_BUFFER, 0)
         self._restore_default_vao()
         GL.glUseProgram(0)
 
     def destroy_gl(self):
+        vbos = []
         if self._vbo is not None:
-            GL.glDeleteBuffers(1, [self._vbo])
+            vbos.append(self._vbo)
             self._vbo = None
+        for entry in self._layer_patches.values():
+            if entry[0] is not None:
+                vbos.append(entry[0])
+        self._layer_patches.clear()
+        self._pending_patches.clear()
+        if self._obsolete_vbos:
+            vbos.extend(self._obsolete_vbos)
+            self._obsolete_vbos.clear()
+        if vbos:
+            GL.glDeleteBuffers(len(vbos), vbos)
         if self._vao is not None:
             GL.glDeleteVertexArrays(1, [self._vao])
             self._vao = None
@@ -535,6 +663,7 @@ class MainWindow(QMainWindow):
         self.polygon_border = None
         self._allowed_space_state = None
         self.num_layers = 0
+        self._layer_zs = np.empty(0, dtype=np.float32)
         self._backend = None
         self._worker_thread = None
         self._worker = None
@@ -697,7 +826,33 @@ class MainWindow(QMainWindow):
             self.update_preview()
             self.show_settings_checkbox.setChecked(True)
 
-    def _apply_preview_data(self, nodes, layer_end, num_layers, centroid, recenter=True):
+    def _layer_index_for_z(self, z):
+        if z is None or self._layer_zs is None or len(self._layer_zs) == 0:
+            return None
+        try:
+            z_val = float(z)
+        except (TypeError, ValueError):
+            return None
+        if not np.isfinite(z_val):
+            return None
+        return int(np.argmin(np.abs(self._layer_zs - z_val)))
+
+    def _set_slider_quiet(self, idx):
+        was_blocked = self.layer_slider.blockSignals(True)
+        try:
+            self.layer_slider.setValue(idx)
+        finally:
+            self.layer_slider.blockSignals(was_blocked)
+
+    def _set_preview_to_z(self, z):
+        idx = self._layer_index_for_z(z)
+        if idx is None or self.current_plot is None:
+            return
+        if int(round(self.layer_slider.value())) != idx:
+            self._set_slider_quiet(idx)
+        self.current_plot.set_max_layer(idx)
+
+    def _apply_preview_data(self, nodes, layer_end, num_layers, centroid, layer_zs=None, recenter=True, focus_z=None):
         if nodes is None or num_layers == 0 or len(layer_end) == 0:
             return
 
@@ -706,19 +861,25 @@ class MainWindow(QMainWindow):
         prev_val = int(round(self.layer_slider.value()))
 
         self.num_layers = num_layers
+        if layer_zs is not None:
+            self._layer_zs = layer_zs
         self.draw_allowed_space_border(self.settings_menu.data)
 
         if self.current_plot is None:
             self.current_plot = GCodeCapsuleItem(radius=0.44)
             self.preview.addItem(self.current_plot)
 
-        self.current_plot.set_gcode_data(nodes, layer_end, num_layers, radius=0.44)
-
         max_layer_idx = max(num_layers - 1, 0)
+        focus_idx = self._layer_index_for_z(focus_z) if focus_z is not None else None
+        if focus_idx is not None:
+            target_val = min(focus_idx, max_layer_idx)
+        else:
+            target_val = max_layer_idx if (recenter or was_at_top) else min(prev_val, max_layer_idx)
+
+        self.current_plot.set_gcode_data(nodes, layer_end, num_layers, radius=0.44, max_layer=target_val)
+
         self.layer_slider.setRange(0, max_layer_idx, step_size=1)
-        target_val = max_layer_idx if (recenter or was_at_top) else min(prev_val, max_layer_idx)
-        self.layer_slider.setValue(target_val)
-        self.current_plot.set_max_layer(target_val)
+        self._set_slider_quiet(target_val)
         self.layer_slider.setVisible(True)
 
         if recenter:
@@ -733,8 +894,8 @@ class MainWindow(QMainWindow):
         if self.selected_file is None:
             return
 
-        nodes, layer_end, num_layers, centroid = parse_gcode_fast(self.selected_file)
-        self._apply_preview_data(nodes, layer_end, num_layers, centroid, recenter=True)
+        nodes, layer_end, num_layers, centroid, layer_zs = parse_gcode_fast(self.selected_file, return_zs=True)
+        self._apply_preview_data(nodes, layer_end, num_layers, centroid, layer_zs=layer_zs, recenter=True)
 
     def _set_processing_state(self, running):
         self.file_selection.setEnabled(not running)
@@ -771,6 +932,8 @@ class MainWindow(QMainWindow):
 
         self.processed_layers = None
         self.processed_modified = False
+        if self.current_plot is not None:
+            self.current_plot.clear_layer_patches()
         self._set_processing_state(True)
         self.status_label.setText("Starting arc generation...")
 
@@ -783,7 +946,7 @@ class MainWindow(QMainWindow):
         self._worker.moveToThread(self._worker_thread)
 
         self._worker_thread.started.connect(self._worker.run)
-        self._worker.previewUpdated.connect(self.on_live_preview_updated)
+        self._worker.layerPatched.connect(self.on_layer_patched)
         self._worker.progressUpdated.connect(self.on_progress_updated)
         self._worker.statusUpdated.connect(self.on_status_updated)
         self._worker.warningReceived.connect(self.on_warning_received)
@@ -803,15 +966,26 @@ class MainWindow(QMainWindow):
             self.status_label.setText("Cancelling...")
             self._worker.cancel()
 
-    @pyqtSlot(object, object, int, object)
-    def on_live_preview_updated(self, nodes, layer_end, num_layers, centroid):
-        self._apply_preview_data(nodes, layer_end, num_layers, centroid, recenter=False)
+    @pyqtSlot(object, object)
+    def on_layer_patched(self, z, patch_nodes):
+        if self.current_plot is None or patch_nodes is None or patch_nodes.shape[0] < 2:
+            return
+        lid = self._layer_index_for_z(z)
+        if lid is None:
+            return
+        t = np.float32(lid) * np.float32(1.0 / max(self.num_layers, 1))
+        valid_mask = patch_nodes[:, 3] >= 0.0
+        patch_nodes[valid_mask, 3] = t
+        self._set_slider_quiet(lid)
+        self.current_plot.set_layer_patch(lid, patch_nodes, max_layer=lid)
 
-    @pyqtSlot(int, int)
-    def on_progress_updated(self, current, total):
+    @pyqtSlot(int, int, object)
+    def on_progress_updated(self, current, total, z):
         if total > 0:
             self.progress_bar.setMaximum(total)
             self.progress_bar.setValue(current)
+        if z is not None:
+            self._set_preview_to_z(z)
 
     @pyqtSlot(str)
     def on_status_updated(self, message):
@@ -1801,7 +1975,7 @@ def _repack_sorted_layers(nodes, seg_starts, seg_ends, order, seg_layer_ids, num
 
 def _finalize_layers(nodes, seg_starts, seg_ends, seg_zs, seg_count):
     if seg_count == 0 or nodes.shape[0] == 0:
-        return None, np.empty(0, dtype=np.int32), 0
+        return None, np.empty(0, dtype=np.int32), 0, np.empty(0, dtype=np.float32)
 
     unique_zs = np.unique(seg_zs)
     num_layers = int(unique_zs.shape[0])
@@ -1809,26 +1983,31 @@ def _finalize_layers(nodes, seg_starts, seg_ends, seg_zs, seg_count):
 
     if _is_monotonic_nondecreasing(seg_zs, seg_count):
         layer_end = _assign_layers_inplace(nodes, seg_starts, seg_ends, seg_layer_ids, num_layers)
-        return nodes, layer_end, num_layers
+        return nodes, layer_end, num_layers, unique_zs
     else:
         order = np.argsort(seg_zs, kind='stable').astype(np.int32)
         sorted_nodes, layer_end = _repack_sorted_layers(nodes, seg_starts, seg_ends, order, seg_layer_ids, num_layers)
-        return sorted_nodes, layer_end, num_layers
+        return sorted_nodes, layer_end, num_layers, unique_zs
 
 
-def parse_gcode_bytes(raw):
-    """Parse a writable uint8 numpy array into GPU-ready (nodes, layer_end, num_layers, centroid)."""
+def parse_gcode_bytes(raw, return_zs=False):
+    """Parse a writable uint8 numpy array into GPU-ready (nodes, layer_end, num_layers, centroid[, unique_zs])."""
     nodes, seg_starts, seg_ends, seg_zs, seg_count, pt_count, centroid = _parse_gcode_bytes_numba(raw)
     if pt_count == 0 or seg_count == 0:
-        return None, np.empty(0, dtype=np.int32), 0, centroid
-    nodes, layer_end, num_layers = _finalize_layers(nodes, seg_starts, seg_ends, seg_zs, seg_count)
+        empty = np.empty(0, dtype=np.int32)
+        if return_zs:
+            return None, empty, 0, centroid, np.empty(0, dtype=np.float32)
+        return None, empty, 0, centroid
+    nodes, layer_end, num_layers, unique_zs = _finalize_layers(nodes, seg_starts, seg_ends, seg_zs, seg_count)
+    if return_zs:
+        return nodes, layer_end, num_layers, centroid, unique_zs
     return nodes, layer_end, num_layers, centroid
 
 
-def parse_gcode_fast(file_path):
-    """Fast binary G-code parser returning GPU-ready (nodes, layer_end, num_layers, centroid)."""
+def parse_gcode_fast(file_path, return_zs=False):
+    """Fast binary G-code parser returning GPU-ready (nodes, layer_end, num_layers, centroid[, unique_zs])."""
     raw = np.fromfile(file_path, dtype=np.uint8)
-    return parse_gcode_bytes(raw)
+    return parse_gcode_bytes(raw, return_zs=return_zs)
 
 
 def parse_gcode(file_path):

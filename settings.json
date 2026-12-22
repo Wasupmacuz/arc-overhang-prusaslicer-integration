@@ -1,7 +1,7 @@
 {
     "General Settings": {
         "Path2Output": {
-            "value": "D:\\Downloads\\output.gcode",
+            "value": "D:/Downloads/output.gcode",
             "description": "Leave empty to overwrite the file or write to a new file. Full path required.",
             "name": "Output Path"
         },
@@ -260,12 +260,12 @@
             "step_size": 0.01
         },
         "doSpecialCooling": {
-            "value": false,
+            "value": true,
             "description": "Use to enable/disable Hilbert curves and slower movement above arc overhangs. Should be `True` to prevent warping",
             "name": "Do Special Cooling"
         },
         "specialCoolingZdist": {
-            "value": 0.0,
+            "value": 4.5,
             "description": "Use the special cooling XX mm above the arcs.",
             "name": "Special Cooling Z Distance",
             "min": 0.0,
